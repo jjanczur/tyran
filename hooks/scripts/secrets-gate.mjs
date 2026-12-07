@@ -2546,10 +2546,31 @@ export async function buildPayload(target, extraFiles, { runner, budget, ceiling
       const listed = await git(['-C', target.dir, 'rev-list', '--objects', ...range], {
         runner, timeoutMs: budget(GIT_BUDGET_MS), what: 'listing the objects this push would publish',
       });
+      const listedHere = [];
       for (const line of String(listed).split('\n')) {
         const space = line.indexOf(' ');
         if (space === -1) continue; // a commit, which carries no path
-        objects.push({ sha: line.slice(0, space), path: line.slice(space + 1) });
+        listedHere.push({ sha: line.slice(0, space), path: line.slice(space + 1) });
+      }
+      objects.push(...listedHere);
+      // `rev-list --objects` names each object ONCE, under the first path it
+      // met. The same bytes under an allowlisted path and a normal one were
+      // then scanned only under the first (review of 522f420, S-5), so every
+      // path a new object takes in the pushed commits is listed as well.
+      const fresh = new Set(listedHere.map((o) => o.sha));
+      if (fresh.size > 0) {
+        const changes = await git(
+          ['-C', target.dir, 'log', '--raw', '--no-abbrev', '--no-renames', '--root', '-m', '-z', '--format=', ...range],
+          { runner, timeoutMs: budget(GIT_BUDGET_MS), what: 'listing the paths this push would publish' },
+        );
+        // `-z`: `:<mode> <mode> <sha> <sha> <status>` NUL `<path>` NUL, per change.
+        const fields = String(changes).split(String.fromCharCode(0));
+        for (let k = 0; k + 1 < fields.length; k++) {
+          const m = /^:\d+ \d+ [0-9a-f]+ ([0-9a-f]+) [A-Z]/.exec(fields[k].replace(/^\n+/, ''));
+          if (m === null) continue;
+          if (fresh.has(m[1])) objects.push({ sha: m[1], path: fields[k + 1] });
+          k++;
+        }
       }
     }
     await addBlobs(target.dir, objects, add, { runner, budget, ceiling });

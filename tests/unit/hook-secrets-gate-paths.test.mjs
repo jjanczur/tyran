@@ -164,6 +164,24 @@ test('gate: identical bytes under an allowlisted path and a normal one are scann
   }
 });
 
+test('gate: on a push too, identical bytes under an allowlisted path and a normal one are scanned under both', { skip: NEEDS_SCANNER }, async () => {
+  // `git rev-list --objects` names each object ONCE, under one path, so the
+  // push needs the paths from the commits themselves.
+  const dir = repo(OR_TESTS);
+  const remote = tempDir('tyran-paths-remote-');
+  git(remote, 'init', '-q', '--bare');
+  git(dir, 'remote', 'add', 'origin', remote);
+  git(dir, 'push', '-q', 'origin', 'main');
+  const key = fakeSecret();
+  put(dir, '__tests__/k.pem', key);
+  put(dir, 'src/k.pem', key);
+  git(dir, 'add', '-A');
+  git(dir, 'commit', '-q', '-m', 'both');
+  const verdict = await gate('git push origin main', dir);
+  assert.equal(verdict.decision, 'deny', JSON.stringify(verdict));
+  assert.match(verdict.reason, /src\/k\.pem/);
+});
+
 test('gate: an allowlist regex that matches the empty string does not silence a file outside it', { skip: NEEDS_SCANNER }, async () => {
   const dir = repo(MATCHES_EMPTY);
   put(dir, 'src/server.pem', fakeSecret());

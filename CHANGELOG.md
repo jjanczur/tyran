@@ -35,7 +35,9 @@ Older than this release: one object was kept under the first of its paths in
 sort order, so with a tracked `.gitleaks.toml` allowlisting `__tests__/`, a
 key copied to `__tests__/k.pem` and `src/k.pem` was scanned only as the
 allowlisted fixture and the copy in `src/` was committed unscanned. Every path
-is now scanned, and the object counts against the ceiling once per path.
+is now scanned, on a commit and on a push (where the pushed commits' own paths
+are listed, because `rev-list --objects` names each object once), and the
+object counts against the ceiling once per path, with or without a config.
 
 **secrets-gate: `secrets.max_payload_mib`.** The 10 MiB ceiling is the
 default; `.tyran/config.yaml` may set 1..20. The top is measured end to end

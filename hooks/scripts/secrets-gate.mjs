@@ -62,6 +62,7 @@
  * It is never interpolated into another command and never expanded.
  */
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { realpathSync, statSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
@@ -2119,8 +2120,20 @@ async function assertNoSameCommandWrites(target, { runner, budget }) {
  */
 export async function buildPayload(target, extraFiles, { runner, budget }) {
   const chunks = [];
+  // One path with one content is scanned and counted ONCE. The sources below
+  // overlap: a modified file that `git add` names is both a working-tree diff
+  // entry and an added path, a staged file named again is both an index blob
+  // and a disk read, and an untracked file named beside `-A` is listed twice.
+  // Counted twice, two 3 MB catalogues committed on one line were refused as
+  // 12 MB while the same commit as two commands passed. The key is the label
+  // AND the bytes: the staged and the on-disk version of one path can differ,
+  // and then both are scanned, because the commit may take either.
+  const seen = new Set();
   const add = (label, body) => {
     if (body.length === 0) return;
+    const key = `${label}\0${createHash('sha256').update(body).digest('hex')}`;
+    if (seen.has(key)) return;
+    seen.add(key);
     chunks.push({ label, body });
   };
 

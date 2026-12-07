@@ -460,6 +460,112 @@ export function shellWords(segment) {
   return { words, closed: quote === null };
 }
 
+// ------------------------------------- a directory named through a variable
+
+/** A value this gate will put in place of `$NAME`: a path with no shell meaning at all. */
+const LITERAL_VALUE = /^[A-Za-z0-9_./@%+=:,-]+$/;
+
+/** `cd`/`pushd` whose whole argument is one variable: `$W`, `${W}`, `"$W"`, `"${W}"`. */
+const CD_VARIABLE = /^(\s*(?:cd|pushd)\s+)(?:"\$\{([A-Za-z_]\w*)\}"|"\$([A-Za-z_]\w*)"|\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*))(\s*)$/;
+
+/** A statement that is one assignment and nothing else, `export` allowed. */
+const WHOLE_ASSIGNMENT = /^\s*(?:export\s+)?([A-Za-z_]\w*)=(\S*)\s*$/;
+
+/**
+ * The command with `cd "$W"` rewritten to `cd <value>` where `W` was given a
+ * literal value earlier on the same line, unconditionally, in this shell.
+ * Only the walk that finds the working directory reads the result; the text
+ * that is scanned is always the command as written.
+ *
+ * `W=/path; cd "$W" && git commit` was refused as if the directory were
+ * unknowable, though the line said it two words earlier. Every condition below
+ * keeps the old refusal wherever the value is not certain:
+ *
+ *  - the split HONOURS quotes (unlike `splitSegments`, whose safe direction is
+ *    more segments): an "assignment" inside a commit message must never be
+ *    read as one. A here-doc, a backquote or `$(` returns the line unchanged;
+ *  - the assignment is a statement of its own, so the prefix form
+ *    (`W=/x cd "$W"`, where `$W` is expanded first) is not one;
+ *  - the value is a plain path (`LITERAL_VALUE`), unquoted or wholly quoted;
+ *  - the separators are `;`, a newline or `&&`. An assignment behind `&&` is
+ *    forgotten at the next `;` or newline (`false && W=/x; cd $W`), and any
+ *    other separator (a pipe, `||`, `&`, a bracket) forgets every variable,
+ *    because the shell may run either side in a subshell or not at all;
+ *  - any later mention of the bare name (`unset W`, `read W`, `for W in`,
+ *    `W=...` again) forgets it.
+ */
+export function substituteLiteralVariables(command) {
+  const text = String(command);
+  if (/(^|[^<])<<-?(?!<)/.test(text) || text.includes('`') || text.includes('$(')) return text;
+  // Statements with their offsets and the separator run in front of each.
+  const statements = [];
+  let start = 0;
+  let run = '';
+  let quote = null;
+  const close = (end) => {
+    if (text.slice(start, end).trim() !== '') {
+      statements.push({ start, end, before: run });
+      run = '';
+    }
+  };
+  for (let k = 0; k < text.length; k++) {
+    const ch = text[k];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+    } else if (quote === '"') {
+      if (ch === '\\') k++;
+      else if (ch === '"') quote = null;
+    } else if (ch === '\\') {
+      k++;
+    } else if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (';&|\n()<>'.includes(ch)) {
+      close(k);
+      run += ch;
+      start = k + 1;
+    }
+  }
+  if (quote !== null) return text;
+  close(text.length);
+
+  const vars = new Map();
+  let out = '';
+  let copied = 0;
+  for (const st of statements) {
+    const sep = st.before.replace(/[ \t]/g, '');
+    if (sep === '' || /^[;\n]+$/.test(sep)) {
+      for (const [name, v] of vars) if (v.conditional) vars.delete(name);
+    } else if (sep !== '&&') {
+      vars.clear();
+    }
+    const body = text.slice(st.start, st.end);
+    const assigned = WHOLE_ASSIGNMENT.exec(body);
+    if (assigned !== null) {
+      const words = shellWords(body.trim()).words;
+      const value = words.at(-1).slice(assigned[1].length + 1);
+      const raw = assigned[2];
+      const quotedWhole = /^'[^']*'$|^"[^"$\\]*"$/.test(raw);
+      if ((quotedWhole || !/['"\\]/.test(raw)) && LITERAL_VALUE.test(value)) {
+        vars.set(assigned[1], { value, conditional: sep === '&&' });
+      } else {
+        vars.delete(assigned[1]);
+      }
+      continue;
+    }
+    const use = CD_VARIABLE.exec(body);
+    const name = use === null ? null : (use[2] ?? use[3] ?? use[4] ?? use[5]);
+    if (name !== null && vars.has(name)) {
+      out += text.slice(copied, st.start) + use[1] + vars.get(name).value + use[6];
+      copied = st.end;
+      continue;
+    }
+    for (const known of [...vars.keys()]) {
+      if (new RegExp(`(^|[^$\\w{])${known}(?!\\w)`).test(body)) vars.delete(known);
+    }
+  }
+  return out + text.slice(copied);
+}
+
 /** `NAME=value` in the program slot: an assignment for the command after it. */
 const ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
@@ -905,8 +1011,8 @@ export class ScanFailure extends Error {
 const UNMODELLABLE_REMEDY =
   'The gate never expands variables, globs or command substitutions, and never runs a shell to ' +
   'find out where a command would land — that is what keeps a model-written command line out of ' +
-  'a shell. Write the path literally, run the command from that directory, or split it into ' +
-  'separate tool calls so each one is unambiguous.';
+  'a shell. Write the path literally (`git -C <literal path> commit ...`), run the command from that ' +
+  'directory, or split it into separate tool calls so each one is unambiguous.';
 
 /**
  * `--force-with-lease=<ref>:<full object name>`. Group 1 is the flag and ref,
@@ -973,7 +1079,9 @@ export function planCommand(command, startDir) {
    */
   const written = [];
 
-  for (const { text: segment, before } of splitSegmentsWithSeparators(command)) {
+  // `W=/x; cd "$W"` is walked as `cd /x` (see `substituteLiteralVariables`).
+  // Only the walk: every check on the TEXT below still reads `command`.
+  for (const { text: segment, before } of splitSegmentsWithSeparators(substituteLiteralVariables(command))) {
     const raw = tokensOf(segment);
     if (raw.length === 0) continue;
 
@@ -1053,7 +1161,12 @@ export function planCommand(command, startDir) {
       } else if (arg === '-') {
         unmodellable.push({ what: '`cd -` returns to a directory this gate never saw' });
       } else if (!isLiteralPath(arg)) {
-        unmodellable.push({ what: `\`${move}\` names a directory that needs shell expansion` });
+        unmodellable.push({
+          what:
+            `\`${move}\` names a directory that needs shell expansion (a variable is followed only when ` +
+            'a plain `NAME=/path` statement sets it earlier on the same line); name the repository with ' +
+            '`git -C <literal path>` instead',
+        });
       } else {
         if (move === 'pushd') stack.push(cur);
         cur = resolvePath(cur, arg);

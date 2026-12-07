@@ -2058,8 +2058,9 @@ async function decideBash({ input, toolInput, root, runner, budget, boundaries, 
     throw new PolicyFailure(
       `this command pushes, and ${what.length} part(s) of it decide WHERE in a way this gate ` +
         `cannot follow:\n${what.map((w) => `  - ${w}`).join('\n')}`,
-      'Write the path literally, run the command from that directory, or split it into separate ' +
-        'tool calls so each one is unambiguous. The gate never expands variables or runs a shell ' +
+      'Write the path literally (`git -C <literal path> push ...`), run the command from that ' +
+        'directory, or split it into separate tool calls so each one is unambiguous. A variable is ' +
+        'followed only when a plain `NAME=/path` statement sets it earlier on the same line. The gate never expands variables or runs a shell ' +
         'to find out where a command would land.',
     );
   }

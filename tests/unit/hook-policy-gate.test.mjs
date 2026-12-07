@@ -611,6 +611,22 @@ test('deploy: a command that cannot be modelled refuses rather than assuming', a
   }
 });
 
+test('deploy: a directory held in a variable set earlier on the line is followed, and judged', async () => {
+  // `W=/path; cd "$W" && git push` was refused as unreadable. The lexer now
+  // follows a plain literal assignment, so the push is JUDGED: under P1 a
+  // push to main is refused for what it is, not for its spelling.
+  const dir = withClass(repoWithRemote(), 'P1');
+  const got = await ask(bashInput(`W=${dir}; cd "$W" && git push origin main`, tempDir('tyran-elsewhere-')), dir);
+  assert.equal(got.decision, 'deny');
+  assert.doesNotMatch(got.reason, /cannot follow/);
+  assert.match(got.reason, /default branch is `main`/);
+  // A variable that cannot be read statically is still refused, and the
+  // refusal names the spelling that works.
+  const opaque = await ask(bashInput('cd "$TARGET" && git push origin feature/x', dir), dir);
+  assert.equal(opaque.decision, 'deny');
+  assert.match(opaque.reason, /git -C/);
+});
+
 test('deploy: a Bash call with no push is not the deployment class business', async () => {
   const dir = withClass(repoWithRemote(), 'P1');
   for (const command of ['npm test', 'git commit -m x', 'git status', 'ls -la']) {

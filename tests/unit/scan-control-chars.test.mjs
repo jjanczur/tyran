@@ -1049,6 +1049,7 @@ test('THIS repository scans clean end to end', () => {
     "tests/unit/hook-policy-gate.test.mjs",
     "tests/unit/hook-pre-compact.test.mjs",
     "tests/unit/hook-retro-gate.test.mjs",
+    "tests/unit/hook-secrets-gate-cd-variable.test.mjs",
     "tests/unit/hook-secrets-gate-delete-refspec.test.mjs",
     "tests/unit/hook-secrets-gate-lease-sha.test.mjs",
     "tests/unit/hook-secrets-gate-paths.test.mjs",

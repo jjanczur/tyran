@@ -291,9 +291,9 @@ const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
  * never be granted to text that is really another statement, so the split
  * honours quotes and gives up — null, which means "decode everything", the
  * behaviour before this existed — on anything it does not model: an
- * unbalanced quote (an apostrophe in a comment), a here-doc (its body is
- * not a statement), or a command substitution (it runs a second command
- * inside an argument).
+ * unbalanced quote, a comment (`# don't` then `# it's` balance each other
+ * across the lines between them), a here-doc (its body is not a statement),
+ * or a command substitution (it runs a second command inside an argument).
  */
 export function shellStatements(command) {
   const text = String(command);
@@ -337,6 +337,9 @@ export function shellStatements(command) {
       continue;
     }
     if ((ch === '<' || ch === '>') && text[k + 1] === '(') return null;
+    // A comment: its text is not shell, and an apostrophe in it (`# don't`)
+    // would pair with one in a later comment and hide the lines between.
+    if (ch === '#' && (current === '' || /\s$/.test(current))) return null;
     if (ch === '\\') {
       current += ch;
       if (k + 1 < text.length) current += text[++k];

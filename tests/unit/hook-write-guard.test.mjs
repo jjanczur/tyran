@@ -452,6 +452,11 @@ test('an unbalanced quote or a here-doc falls back to decoding the whole line', 
     judge({ tool_name: 'Bash', tool_input: { command: 'grep x <<EOF\n' + String.raw`(a)\1` + '\nEOF' } }).decision,
     'deny',
   );
+  // Two comments whose apostrophes pair up would hide the line between them.
+  const commented = 'grep -c x f # don' + "'" + 't\n' + String.raw`printf 'a\x1bb' > f` + '\n# it' + "'" + 's';
+  assert.equal(judge({ tool_name: 'Bash', tool_input: { command: commented } }).decision, 'deny');
+  assert.equal(shellStatements('grep x f # a comment'), null);
+  assert.notEqual(shellStatements('grep a#b f'), null, 'a # inside a word is not a comment');
   // The split itself declines, rather than happening to deny for another reason.
   assert.equal(shellStatements('grep x <<EOF\nit is\nEOF'), null);
   assert.equal(shellStatements("grep x <<-'EOF'\nit is\nEOF"), null);

@@ -530,6 +530,10 @@ export function substituteLiteralVariables(command) {
       else if (ch === '"') quote = null;
     } else if (ch === '\\') {
       k++;
+    } else if (ch === '#' && (k === 0 || /[\s;&|()<>]/.test(text[k - 1]))) {
+      // A comment. `W=/safe # ; W=/other` assigns /safe; read as code, the
+      // second assignment would win. Not modelled: the line is left as is.
+      return text;
     } else if (ch === "'" || ch === '"') {
       quote = ch;
     } else if (';&|\n()<>'.includes(ch)) {

@@ -46,23 +46,52 @@ on catalogue-like text (review measured 7.8-8.1 s on TypeScript-shaped text,
 and keyword-dense text overran at 9.5 MiB already), at 24 MiB it once overran. Past the ceiling or the deadline the gate still
 refuses, and the refusal names the knob.
 
-**secrets-gate and policy-gate: a `cd` that may not have run, `CDPATH`, and
-`chdir`.** Holes main has, in the literal form: `false && cd clean && git
-commit -m x; git commit -m y` and `true || cd clean && git commit -m x`
-scanned `clean` while the commit ran where the shell still was, and
-`CDPATH=evil; cd clean && git commit` scanned `clean` while bash committed in
-`evil/clean`. A `cd` behind `&&`, in a subshell, a group, a pipe or the
-background, or into a directory that does not exist, now moves the walk only
-for the rest of its own `&&` chain, and a git command after the chain ends is
-refused; behind `||` the directory is unknown at once; a relative `cd` on a
-line that sets `CDPATH` is refused; after `chdir` (zsh only; "command not
-found" in bash and sh) the directory is unknown. Lines main passed are now
-refused in these classes (use `git -C <path>` or separate calls):
+**secrets-gate and policy-gate: a `cd` that may not have run or cannot be
+placed, `CDPATH`, and `chdir`.** Holes main has, in the literal form: `false
+&& cd clean && git commit -m x; git commit -m y` and `true || cd clean && git
+commit -m x` scanned `clean` while the commit ran where the shell still was,
+and `CDPATH=evil; cd clean && git commit` scanned `clean` while bash committed
+in `evil/clean`. A `cd` behind `&&`, in a subshell or a command substitution, a
+pipe or the background, or into a directory that does not exist, now moves the
+walk only for the rest of its own `&&` chain, and a git command after the
+chain ends is refused; behind `||` the directory is unknown at once; a
+relative `cd` on a line that sets `CDPATH` is refused; after `chdir` (zsh only;
+"command not found" in bash and sh) the directory is unknown.
+
+Main also saw a `cd` only as the first word of its statement, so `if cd dirty;
+then git commit -m x; fi` and `! cd dirty; git commit -m x` scanned the
+directory the line started in and committed the key in `dirty`. A move the
+walk cannot place in time now leaves the directory unknown for the rest of the
+line: behind `!`, `time`, a keyword, a prefix that runs a program (`env cd x`
+runs an external `cd`) or a prefix with an option (`command -p cd x` moves
+bash, not zsh); anywhere inside an `if`, a loop, a `case`, a `{ … }` group or a
+quoted value, or in a statement a keyword leads (zsh's `if [[ -d x ]] cd x`);
+`cd old new`; and `pushd`/`popd` with an option or a `+N`. A function
+definition, an `alias`, a `trap`, or a shell started on the line with a move
+after it (`bash -c 'cd x && git commit'`) does the same from where it stands,
+and a loop with a move in it from its first word. The word after a
+keyword is read as the program, so `if true; then eval "cd x"; fi`, which main
+read as the program `then`, is refused like any `eval`. A `cd` behind zsh's
+`noglob` or `nocorrect` leaves the directory unknown too, in every shell: zsh
+runs it, while bash and sh fail with "command not found" and stay.
+
+Lines main passed are now refused in these classes (use `git -C <path>` or
+separate calls):
 - a `cd` that may not have run: after `&&` with a left side that can fail
   (`git status && cd sub && ls; git add f.txt && git commit -m x`), or after
   `||` (`true || cd sub && git commit -m x`);
 - `CDPATH` set on the line (`CDPATH=nowhere; cd sub && git commit -m x`);
-- any `chdir` (`chdir sub; git commit -m x`).
+- any `chdir` (`chdir sub; git commit -m x`);
+- a `cd` behind `!`, `time`, a keyword, a prefix such as `env` or `noglob`, or
+  a prefix with an option (`command -p`), or inside an `if`, a loop, a `case` or a `{ … }`
+  group (`if cd sub; then git commit -m x; fi`, `time cd sub && git commit -m
+  x`);
+- a `cd` inside a quoted value, or with two directories (`git commit -m "a; cd
+  b" && git push`, `cd sub other && git commit -m x`), and `pushd`/`popd` with
+  an option or a `+N` (`pushd -n sub; git commit -m x`);
+- a function definition, an `alias` or a `trap` before a git command, a loop
+  with a `cd` in it (`f() { git commit -m x; }; f`), or a shell started on the
+  line with a `cd` after it (`bash -c 'cd sub && git commit -m x'`).
 
 `cd "$W"` is still refused, as on main: write the literal path. The walk's
 known gaps are listed in docs/hooks.md.

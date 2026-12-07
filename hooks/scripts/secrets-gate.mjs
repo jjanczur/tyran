@@ -243,7 +243,99 @@ export const EXPANSION_CHARS = '$`*?[]~!';
  */
 const TRANSPARENT_PREFIXES = new Set([
   'sudo', 'env', 'nohup', 'time', 'nice', 'ionice', 'stdbuf', 'command', 'builtin', 'exec', 'xargs',
+  'noglob', 'nocorrect',
 ]);
+
+/**
+ * The prefixes above that run `cd` as THIS shell's builtin, so a move behind
+ * them is a move. The rest run a program: `env cd x` and `nice cd x` start an
+ * external `cd` (or fail to find one), and the shell stays where it was.
+ * `noglob` and `nocorrect` are NOT here: zsh runs the `cd` behind them, while
+ * bash and sh fail with "command not found" and stay, so the directory after
+ * them is unknown in every shell, as after `chdir`.
+ */
+const IN_SHELL_PREFIXES = new Set(['command', 'builtin']);
+
+/** The builtins that move the shell: `chdir` is zsh's spelling of `cd`. */
+const MOVERS = new Set(['cd', 'pushd', 'popd', 'chdir']);
+
+/**
+ * Shell words that lead a statement without being its program. `time` is
+ * also a transparent prefix above, for finding the git command behind it;
+ * here it is a keyword, so `time if …` still opens a block, and `time cd x`
+ * is not followed (in a POSIX sh such as dash it is the program
+ * `/usr/bin/time`). `repeat` and `foreach` are zsh.
+ */
+const LEADING_KEYWORDS = new Set([
+  '!', 'time', 'if', 'then', 'elif', 'else', 'while', 'until', 'do', 'for', 'case', 'select', 'coproc',
+  'repeat', 'foreach',
+]);
+/** Keywords that open a compound command, the words that close one, and the loops among them. */
+const BLOCK_OPENERS = new Set(['if', 'while', 'until', 'for', 'select', 'case', 'repeat', 'foreach']);
+const BLOCK_CLOSERS = new Set(['fi', 'done', 'esac']);
+const LOOP_OPENERS = new Set(['while', 'until', 'for', 'select', 'repeat', 'foreach']);
+
+/**
+ * Shells. One started on the line (`bash -c '…'`, `sh <<EOF`, `| zsh`) runs
+ * text this walk reads as if it ran here, `cd` included.
+ */
+const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'mksh', 'yash']);
+
+/**
+ * Where a statement's program is: after its leading keywords, `VAR=value`
+ * assignments and transparent prefixes with their options. `wrapped` says a
+ * prefix that runs a program (`env`, `nice`, `sudo` ...) stands in front of
+ * it, or a prefix with an option: `command -p cd x` moves bash and not zsh,
+ * and `command -v cd x` moves neither.
+ */
+function statementHead(raw) {
+  const keywords = [];
+  let at = 0;
+  let wrapped = false;
+  while (at < raw.length && LEADING_KEYWORDS.has(raw[at])) keywords.push(raw[at++]);
+  while (at < raw.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(raw[at])) at++;
+  while (at < raw.length && TRANSPARENT_PREFIXES.has(basename(raw[at]))) {
+    if (!IN_SHELL_PREFIXES.has(basename(raw[at]))) wrapped = true;
+    at++;
+    while (at < raw.length && raw[at].startsWith('-')) {
+      wrapped = true;
+      at++;
+    }
+  }
+  return { keywords, at, wrapped };
+}
+
+/**
+ * True when a statement moves the shell: a move is its program, or stands in
+ * a statement led by a keyword before any git word, which is where zsh's
+ * short forms put it (`if [[ -d x ]] cd x`, `repeat 2 cd x`). After a git
+ * word it is text: `then git commit -m "cd fix"` does not move.
+ */
+function movesShell(raw, head) {
+  if (MOVERS.has(basename(raw[head.at] ?? ''))) return true;
+  if (head.keywords.length === 0) return false;
+  const rest = raw.slice(head.at);
+  const git = rest.findIndex(isGitProgram);
+  return (git === -1 ? rest : rest.slice(0, git)).some((w) => MOVERS.has(basename(w)));
+}
+
+/**
+ * True when the loop that opens at `segments[from]` has a move anywhere in
+ * it, its condition included. The loop runs its body again after the move,
+ * so even a git command written BEFORE the `cd` may run somewhere else.
+ */
+function loopMoves(segments, from) {
+  let depth = 0;
+  for (let k = from; k < segments.length; k++) {
+    const raw = tokensOf(segments[k].text);
+    const head = statementHead(raw);
+    if (movesShell(raw, head)) return true;
+    if (segments[k].quote !== null) continue;
+    depth += head.keywords.filter((w) => BLOCK_OPENERS.has(w)).length;
+    if (BLOCK_CLOSERS.has(raw[head.at]) && --depth <= 0) return false;
+  }
+  return false;
+}
 
 /**
  * Words that can move this shell in a way the model below cannot follow.
@@ -346,11 +438,17 @@ export function splitSegmentsWithSeparators(command) {
   let current = '';
   let run = '';
   let escaped = false;
+  // The quote open at this point: `'`, `$'` or `"`. It never changes where
+  // the line splits; it only records, as `quote` on each segment, whether the
+  // separators in front of it stood inside a quoted value, which is what the
+  // directory walk needs to tell `if` or `{` from the same text in a message.
+  let quote = null;
+  let runQuote = null;
   // A blank segment between two separators (`>&`, `&>`, `>>`) joins them into
   // one run rather than becoming a segment of its own.
   const flush = () => {
     if (current.trim() !== '') {
-      out.push({ text: current, before: run });
+      out.push({ text: current, before: run, quote: run === '' ? null : runQuote });
       run = '';
     }
     current = '';
@@ -362,6 +460,9 @@ export function splitSegmentsWithSeparators(command) {
     // the most likely way to get this patch subtly wrong.
     if (escaped) {
       escaped = false;
+      // Inside single quotes a backslash is a plain character, so the quote
+      // after it still closes the value.
+      if (ch === "'" && quote === "'") quote = null;
       current += ch;
     } else if (ch === '\\') {
       escaped = true;
@@ -379,8 +480,13 @@ export function splitSegmentsWithSeparators(command) {
       // is the shell's own rule: `v2>x` passes `v2` and redirects stdout.
       if (ch === '<' || ch === '>') current = current.replace(/(^|\s)\d+$/, '$1');
       flush();
+      if (run === '') runQuote = quote;
       run += ch;
     } else {
+      if (ch === "'" && quote === null) quote = current.endsWith('$') ? "$'" : "'";
+      else if (ch === "'" && (quote === "'" || quote === "$'")) quote = null;
+      else if (ch === '"' && quote === null) quote = '"';
+      else if (ch === '"' && quote === '"') quote = null;
       current += ch;
     }
   }
@@ -1009,14 +1115,72 @@ export function planCommand(command, startDir) {
   let moveMayNotHaveRun = false;
   /** Set when such a chain has ended: the directory of what follows is not known. */
   let cwdUnknown = false;
+  /**
+   * Set for the rest of the line, and never cleared, when a move stands where
+   * the walk cannot tell whether or when it runs: behind `!`, `time` or a
+   * keyword, inside an `if`, a loop, a `case` or a `{ … }` group, behind a
+   * prefix that runs a program (`env cd x`) or has an option, or inside a
+   * quoted value; `cd old new` (zsh's path substitution) and `pushd`/`popd`
+   * with an option or a `+N`. Also set by a function definition, whose body
+   * runs wherever it is called, an `alias`, a `trap`, and a shell started on
+   * the line. A later absolute `cd` does not restore it: calling a function
+   * can move the shell again, and a loop runs its git commands after its `cd`
+   * as well.
+   */
+  let cwdLost = false;
+  /** Open `if`/loop/`case` blocks and `{` groups, from unquoted words and separators. */
+  let blockDepth = 0;
+  let braceDepth = 0;
+  /** Open subshells and command substitutions; a move inside one lasts only to its end. */
+  let parenDepth = 0;
+  let inBackticks = false;
+  /** The subshell depth each open `case` started at: a `)` there ends a pattern. */
+  const caseDepths = [];
   /** `CDPATH` named on the line decides where a relative `cd` lands. */
   const cdpathOnLine = /\bCDPATH\b/.test(String(command));
 
   const segments = splitSegmentsWithSeparators(command);
   for (let n = 0; n < segments.length; n++) {
-    const { text: segment, before } = segments[n];
+    const { text: segment, before, quote } = segments[n];
+    // Structure is read only from separators outside quotes. A move inside a
+    // quoted value (a message, `bash -c '…'`, `"$(…)"`) is lost below anyway.
+    if (quote === null) {
+      for (const ch of before) {
+        if (ch === '(') parenDepth++;
+        else if (ch === ')' && parenDepth > (caseDepths.at(-1) ?? 0)) parenDepth--;
+        else if (ch === '`') inBackticks = !inBackticks;
+        else if (ch === '{') braceDepth++;
+        else if (ch === '}') braceDepth = Math.max(0, braceDepth - 1);
+      }
+      // `f() { … }`, and zsh's `f() cd x`; not an empty array, `files=()`.
+      if (before.includes('()') && !/[=$]$/.test(segments[n - 1]?.text ?? '')) cwdLost = true;
+    }
     const raw = tokensOf(segment);
     if (raw.length === 0) continue;
+    const head = statementHead(raw);
+    if (quote === null) {
+      for (const w of head.keywords) {
+        if (BLOCK_OPENERS.has(w)) blockDepth++;
+        if (w === 'case') caseDepths.push(parenDepth);
+      }
+      if (BLOCK_CLOSERS.has(raw[head.at])) blockDepth = Math.max(0, blockDepth - 1);
+      if (raw[head.at] === 'esac') caseDepths.pop();
+      // A function's body runs wherever it is called; an alias can rename a
+      // move (`alias c=cd`, then `c ../x` on the next line, in bash after
+      // `shopt -s expand_aliases`); a `trap` on DEBUG runs its text before
+      // every later command.
+      if (['function', 'alias', 'trap'].includes(raw[head.at])) cwdLost = true;
+      if (head.keywords.some((w) => LOOP_OPENERS.has(w)) && loopMoves(segments, n)) cwdLost = true;
+    }
+    // A shell started here runs its own text, `cd` included: `bash -c '…'`, or
+    // one with no script to read, which takes a here-doc or a pipe. When a
+    // move appears anywhere after it, the walk cannot tell which shell moves.
+    if (SHELLS.has(basename(raw[head.at] ?? ''))) {
+      const args = raw.slice(head.at + 1);
+      const runsText = args.some((w) => /^-[A-Za-z]*c[A-Za-z]*$/.test(w)) || args.every((w) => w.startsWith('-'));
+      const rest = [...args, ...segments.slice(n + 1).flatMap((s) => tokensOf(s.text))];
+      if (runsText && rest.some((w) => MOVERS.has(basename(w)))) cwdLost = true;
+    }
     if (moveMayNotHaveRun && endsChain(before)) {
       moveMayNotHaveRun = false;
       cwdUnknown = true;
@@ -1030,8 +1194,9 @@ export function planCommand(command, startDir) {
       written.push(resolvePath(cur, raw[0]));
     }
 
-    // Environment assignments first: they can name the repository outright.
-    let i = 0;
+    // Environment assignments first, after any leading keyword: they can name
+    // the repository outright.
+    let i = head.keywords.length;
     let envGitDir = null;
     let envWorkTree = null;
     while (i < raw.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(raw[i])) {
@@ -1086,9 +1251,26 @@ export function planCommand(command, startDir) {
 
     // ---- directory movement ------------------------------------------------
     const move = basename(program);
+    // A move the walk cannot place in time: see `cwdLost`. Keywords are not
+    // skipped: `if false; then cd x; fi; git commit` never ran its `cd`.
+    if (
+      movesShell(raw, head) &&
+      (quote !== null || head.keywords.length > 0 || head.wrapped || blockDepth > 0 || braceDepth > 0)
+    ) {
+      cwdLost = true;
+      // A statement whose program is not the move is still read for git below.
+      if (MOVERS.has(basename(raw[head.at] ?? ''))) continue;
+    }
+    // `pushd -n x` adds to the stack without moving, `popd +1` drops an entry
+    // without moving, and zsh reads the options differently from bash.
+    if ((move === 'pushd' || move === 'popd') && tokens.slice(1).some((t) => /^[-+]/.test(t))) {
+      cwdLost = true;
+      continue;
+    }
     // Run in this shell, for certain: first in its statement, not in a pipe,
-    // a group or the background.
-    const surelyRuns = /^[;\n\r]*$/.test(before) && !forks(segments[n + 1]?.before ?? '');
+    // a group, a subshell or the background.
+    const surelyRuns =
+      parenDepth === 0 && !inBackticks && /^[;\n\r]*$/.test(before) && !forks(segments[n + 1]?.before ?? '');
     if ((move === 'cd' || move === 'pushd' || move === 'popd') && !surelyRuns) moveMayNotHaveRun = true;
     // Behind `||` the move runs only if what came before FAILED, and
     // `a || cd x && git commit` groups as `(a || cd x) && git commit`: the
@@ -1102,6 +1284,16 @@ export function planCommand(command, startDir) {
       continue;
     }
     if (move === 'cd' || move === 'pushd') {
+      // `cd old new` replaces `old` with `new` in the current path in zsh,
+      // and goes to `old` (or fails) in bash: no single answer.
+      const words = shellWords(segment).words;
+      const after = words.slice(words.findIndex((w) => basename(w) === move) + 1);
+      const comment = after.findIndex((w) => w.startsWith('#'));
+      const named = (comment === -1 ? after : after.slice(0, comment)).filter((w) => !w.startsWith('-'));
+      if (named.length > 1) {
+        cwdLost = true;
+        continue;
+      }
       // `-` has to be admitted here: filtering every token that starts with a
       // dash made the `cd -` branch below unreachable, so a guard that reads
       // as load-bearing was decoration (found by review, ADR-20's own lesson).
@@ -1139,7 +1331,17 @@ export function planCommand(command, startDir) {
 
     // ---- which repository this segment would touch --------------------------
     const hasGit = raw.some(isGitProgram);
-    if (cwdUnknown && hasGit) {
+    if (cwdLost && hasGit) {
+      unmodellable.push({
+        what:
+          'a `cd` on this line stands where this gate cannot tell whether, when or where it runs (behind ' +
+          '`!`, `time`, a keyword, a wrapper such as `env` or `noglob`, or a prefix with an option; inside an `if`, a ' +
+          'loop, a `case`, a `{ … }` group or a quoted value; `cd` with two directories, `pushd`/`popd` ' +
+          'with an option), or the line defines a function, an alias or a trap, or starts a shell, so ' +
+          'this git command\'s directory is not known; name the repository with `git -C <literal path>` ' +
+          'instead, or run the commands in separate calls',
+      });
+    } else if (cwdUnknown && hasGit) {
       unmodellable.push({
         what:
           'a `cd` earlier on this line may not have run (a failed command before it skips it, or its ' +

@@ -15,7 +15,11 @@
  *    the background, into a directory that does not exist) moves the walk
  *    only for the rest of its own `&&` chain;
  *  - a relative `cd` on a line that sets `CDPATH` is refused;
- *  - after `chdir` (zsh only) the directory is unknown.
+ *  - after `chdir` (zsh only) the directory is unknown;
+ *  - a move the walk cannot place in time (behind `!`, `time`, a keyword or
+ *    a wrapper such as `env`; inside an `if`, a loop, a `case`, a `{ }`
+ *    group or a quoted value; after a function definition or an alias)
+ *    leaves the directory unknown for the rest of the line.
  * A `cd` after a command that changed the file system is followed as on main:
  * a declared gap (docs/hooks.md, "Known gaps").
  */
@@ -197,6 +201,236 @@ test('after a chdir the directory is unknown, in every shell', () => {
   assert.deepEqual(resolvedTo('chdir clean; cd /usr; git commit -q -m x', dir), { dirs: ['/usr'], unmodellable: [] });
 });
 
+/**
+ * Review of 65eae5b, S-5: the walk saw a `cd` only as the first word of its
+ * statement. Behind `!`, a keyword or zsh's `noglob`/`nocorrect` it was not
+ * seen at all, and these six forms, run from `clean`, committed the key in
+ * `dirty` on main and on 65eae5b alike.
+ */
+test('S-5: a cd behind ! or a keyword leaves the directory unknown for the rest of the line', () => {
+  const dir = tree();
+  const from = join(dir, 'clean');
+  for (const command of [
+    '! cd ../dirty || git commit -q -m x',
+    '! cd ../dirty; git commit -q -m x',
+    '! pushd ../dirty >/dev/null; git commit -q -m x',
+    'if cd ../dirty; then git commit -q -m x; fi',
+    'if true; then cd ../dirty; fi; git commit -q -m x',
+    // Keywords are not skipped: this `cd` never ran.
+    'if false; then cd ../dirty; fi; git commit -q -m x',
+    'while cd ../dirty; do git commit -q -m x; break; done',
+    'time cd ../dirty; git commit -q -m x',
+    'time cd ../dirty && git commit -q -m x',
+    '! chdir ../dirty; git commit -q -m x',
+    // The program after a keyword is read as one: `eval` here is refused as anywhere.
+    'if true; then eval "$MOVE"; fi; git commit -q -m x',
+  ]) {
+    assert.ok(resolvedTo(command, from).unmodellable.length > 0, command);
+  }
+  // `time` is still transparent for the git command behind it.
+  assert.deepEqual(resolvedTo('time git commit -q -m x', from), { dirs: [from], unmodellable: [] });
+  // A git command behind a keyword is planned where it stands, a `cd` in its
+  // message is text, and one in the same statement before it is not skipped.
+  for (const command of [
+    'if true; then git commit -q -m "cd fix"; fi',
+    'time git commit -q -m "fix cd"',
+    '! git commit -q -m "pushd"',
+    'for i in 1; do git commit -q -m "cd"; done',
+  ]) {
+    assert.deepEqual(resolvedTo(command, from), { dirs: [from], unmodellable: [] }, command);
+  }
+  assert.ok(resolvedTo('if [[ -d cd ]] git commit -q -m x', from).unmodellable.length > 0);
+});
+
+/**
+ * zsh runs the `cd` behind `noglob`/`nocorrect`; bash and sh fail with
+ * "command not found" and stay. Following it (zsh's reading) committed a key
+ * in bash and sh from `dirty` where main refused: the directory after them is
+ * unknown in every shell, as after `chdir`.
+ */
+test('S-5: a cd behind noglob or nocorrect leaves the directory unknown, in every shell', () => {
+  const dir = tree();
+  for (const [from, command] of [
+    ['clean', 'noglob cd ../dirty; git commit -q -m x'],
+    ['clean', 'nocorrect cd ../dirty && git commit -q -m x'],
+    // P3/P3b/P3s and P4b of the round-5 table: zsh lands in clean, bash and sh stay in dirty.
+    ['dirty', 'noglob cd ../clean; git commit -q -m x'],
+    ['dirty', 'nocorrect cd ../clean && git commit -q -m x'],
+    // No later cd makes it known again.
+    ['dirty', `noglob cd ../clean; cd ${join(dir, 'clean')}; git commit -q -m x`],
+  ]) {
+    assert.ok(resolvedTo(command, join(dir, from)).unmodellable.length > 0, command);
+  }
+  // A git command behind them is still found and planned.
+  assert.deepEqual(resolvedTo('noglob git commit -q -m x', join(dir, 'clean')), {
+    dirs: [join(dir, 'clean')],
+    unmodellable: [],
+  });
+  // The plain forms into the clean repository still pass.
+  for (const command of [
+    'cd ../clean && git commit -q -m x',
+    'cd ../clean || exit 1; git commit -q -m x',
+    'command cd ../clean; git commit -q -m x',
+    'builtin cd ../clean; git commit -q -m x',
+  ]) {
+    assert.deepEqual(resolvedTo(command, join(dir, 'dirty')), { dirs: [join(dir, 'clean')], unmodellable: [] }, command);
+  }
+});
+
+test('S-5: a prefix that runs a program runs an external cd, which cannot move the shell', () => {
+  const dir = tree();
+  for (const command of [
+    'env cd ../clean; git commit -q -m x',
+    'nice cd ../clean; git commit -q -m x',
+    'nohup cd ../clean; git commit -q -m x',
+    // An option on the prefix: `command -p cd` moves bash and not zsh, `-v` neither.
+    'command -p cd ../clean; git commit -q -m x',
+    'command -v cd ../clean; git commit -q -m x',
+  ]) {
+    assert.ok(resolvedTo(command, join(dir, 'dirty')).unmodellable.length > 0, command);
+  }
+});
+
+test('S-5: cd with two directories is zsh path substitution, and bash does something else', () => {
+  const dir = tree();
+  // zsh replaces `clean` with `dirty` in $PWD; bash 3.2 goes to `clean`.
+  assert.ok(resolvedTo('cd clean dirty && git commit -q -m x', dir).unmodellable.length > 0);
+  // One directory, quoted, after an option and before a redirection, is still one.
+  assert.deepEqual(resolvedTo('cd -P "clean" >/dev/null && git commit -q -m x', dir), {
+    dirs: [join(dir, 'clean')],
+    unmodellable: [],
+  });
+});
+
+test('S-5: a cd anywhere inside an if, a case or a { } group leaves the directory unknown', () => {
+  const dir = tree();
+  for (const command of [
+    'if false; then echo; cd ../clean; fi; git commit -q -m x',
+    'if true; then echo; else cd ../clean; fi; git commit -q -m x',
+    'case x in x) cd ../clean;; esac; git commit -q -m x',
+    'false && { echo; cd ../clean; }; git commit -q -m x',
+  ]) {
+    assert.ok(resolvedTo(command, join(dir, 'dirty')).unmodellable.length > 0, command);
+  }
+  // Once the block is closed, a cd after it is followed as usual.
+  for (const command of [
+    'if true; then echo; fi; cd ../clean && git commit -q -m x',
+    '{ echo; }; cd ../clean && git commit -q -m x',
+    'echo ${HOME}; git rev-parse stash@{0}; cd ../clean && git commit -q -m x',
+  ]) {
+    const { dirs, unmodellable } = resolvedTo(command, join(dir, 'dirty'));
+    assert.deepEqual({ last: dirs.at(-1), unmodellable }, { last: join(dir, 'clean'), unmodellable: [] }, command);
+  }
+});
+
+test('S-5: a function body or a loop runs its git commands after its cd, so neither is followed', () => {
+  const dir = tree();
+  const from = join(dir, 'clean');
+  for (const command of [
+    // A later absolute cd does not restore the directory: `f` moves again.
+    `f() { cd ../dirty; }; cd ${from}; f; git commit -q -m x`,
+    `f() cd ../dirty; cd ${from}; f; git commit -q -m x`,
+    'f() { git commit -q -m x; }; cd ../dirty; f',
+    'function f { git commit -q -m x; }; cd ../dirty; f',
+    // An alias renames the move (bash expands it on the next line).
+    'shopt -s expand_aliases\nalias c=cd\nc ../dirty\ngit commit -q -m x',
+    // A DEBUG trap runs its text before every later command.
+    'trap cd\\ ../dirty DEBUG; git commit -q -m x',
+    // The second pass commits in dirty, though the commit is written first.
+    'for i in 1 2; do git commit -q -m x; cd ../dirty; done',
+    'while true; do git commit -q -m x && cd ../dirty || break; done',
+    // A `done` inside a quoted message does not end the loop.
+    'for i in 1 2; do git commit -q -m "a\ndone"; cd ../dirty; done',
+  ]) {
+    assert.ok(resolvedTo(command, from).unmodellable.length > 0, command);
+  }
+  // A loop that does not move is read as before, and so is a cd after it.
+  assert.deepEqual(resolvedTo('for f in a b; do git add "$f"; done; git commit -q -m x', from), {
+    dirs: [from],
+    unmodellable: [],
+  });
+  assert.deepEqual(resolvedTo('for f in a b; do echo "$f"; done; cd ../dirty && git commit -q -m x', from), {
+    dirs: [join(dir, 'dirty')],
+    unmodellable: [],
+  });
+});
+
+test('S-5: a cd inside a subshell or a substitution lasts only to its end', () => {
+  const dir = tree();
+  const from = join(dir, 'dirty');
+  for (const command of [
+    '(true; cd ../clean); git commit -q -m x',
+    'X=`true; cd ../clean`; git commit -q -m x',
+    'X="$(true; cd ../clean)"; git commit -q -m x',
+    // A case pattern's `)` does not close the subshell around it.
+    '(case x in x) true;; esac; cd ../clean); git commit -q -m x',
+  ]) {
+    assert.ok(resolvedTo(command, from).unmodellable.length > 0, command);
+  }
+  assert.deepEqual(resolvedTo('(true; cd ../clean && git commit -q -m x)', from), {
+    dirs: [join(dir, 'clean')],
+    unmodellable: [],
+  });
+  // After esac the subshell's own `)` closes it again, and a cd after it is followed.
+  const { dirs, unmodellable } = resolvedTo('(case x in x) true;; esac); true; cd ../clean; git commit -q -m x', from);
+  assert.deepEqual({ last: dirs.at(-1), unmodellable }, { last: join(dir, 'clean'), unmodellable: [] });
+});
+
+test('S-5: a shell started on the line runs its own cd', () => {
+  const dir = tree();
+  for (const [from, command] of [
+    ['clean', "bash -c 'cd ../dirty && git commit -q -m x'"],
+    ['clean', 'sh -c "cd ../dirty; git commit -q -m x"'],
+    ['clean', "zsh -fc 'cd ../dirty; git commit -q -m x'"],
+    ['dirty', 'bash <<EOF\ncd ../clean\nEOF\ngit commit -q -m x'],
+  ]) {
+    assert.ok(resolvedTo(command, join(dir, from)).unmodellable.length > 0, command);
+  }
+  // Without a move after it, or running a script, a shell changes nothing here.
+  const from = join(dir, 'clean');
+  assert.deepEqual(resolvedTo('bash <<EOF\ngit commit -q -m x\nEOF', from), { dirs: [from], unmodellable: [] });
+  assert.deepEqual(resolvedTo('bash scripts/check.sh && cd ../dirty && git commit -q -m x', from), {
+    dirs: [join(dir, 'dirty')],
+    unmodellable: [],
+  });
+});
+
+test('S-5: zsh short forms, time before a keyword, and pushd/popd options', () => {
+  const dir = tree();
+  for (const [from, command] of [
+    ['clean', 'if [[ -d . ]] cd ../dirty; git commit -q -m x'],
+    ['clean', 'repeat 1 cd ../dirty; git commit -q -m x'],
+    ['dirty', 'time if false; then echo; cd ../clean; fi; git commit -q -m x'],
+    ['clean', 'time for i in 1 2; do git commit -q -m x; cd ../dirty; done'],
+    // `pushd -n` does not move bash; `popd +1` drops an entry without moving.
+    ['dirty', 'pushd -n ../clean >/dev/null; git commit -q -m x'],
+    ['dirty', `pushd ${join(dir, 'dirty')}; cd ../clean; popd +1; git commit -q -m x`],
+  ]) {
+    assert.ok(resolvedTo(command, join(dir, from)).unmodellable.length > 0, command);
+  }
+  // Neither an empty array nor a comment after the directory is a new rule.
+  for (const command of ['files=(); cd ../clean && git commit -q -m x', 'cd ../clean # note\ngit commit -q -m x']) {
+    const { dirs, unmodellable } = resolvedTo(command, join(dir, 'dirty'));
+    assert.deepEqual({ last: dirs.at(-1), unmodellable }, { last: join(dir, 'clean'), unmodellable: [] }, command);
+  }
+});
+
+test('S-5: keywords, braces and parentheses inside a quoted value are text', () => {
+  const dir = tree();
+  const from = join(dir, 'dirty');
+  const clean = join(dir, 'clean');
+  for (const command of [
+    'git commit -q -m "Title\n\nif this works\nfor now"; cd ../clean; git commit -q -m y',
+    'git commit -q -m "fix(gate): (a {"; cd ../clean; git commit -q -m y',
+    // A backslash is plain text in single quotes, and escapes a quote in $'...'.
+    "echo 'a\\'; echo 'if {'; cd ../clean; git commit -q -m y",
+    "echo $'it\\'s { if'; cd ../clean; git commit -q -m y",
+  ]) {
+    const { dirs, unmodellable } = resolvedTo(command, from);
+    assert.deepEqual({ last: dirs.at(-1), unmodellable }, { last: clean, unmodellable: [] }, command);
+  }
+});
+
 test('gate: a key committed in a variable-named repository is refused', { skip: NEEDS_SCANNER }, async () => {
   const base = realpathSync(mkdtempSync(join(tmpdir(), 'tyran-cdvar-')));
   temps.push(base);
@@ -219,4 +453,52 @@ test('gate: a key committed in a variable-named repository is refused', { skip: 
     cwd: base,
   });
   assert.equal(verdict.decision, 'deny');
+});
+
+test('gate: the S-5 forms are refused where a shell commits the key, and the plain forms into a clean repo pass', { skip: NEEDS_SCANNER }, async () => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'tyran-cdkw-')));
+  temps.push(base);
+  for (const name of ['clean', 'dirty']) {
+    const repo = join(base, name);
+    mkdirSync(repo);
+    const git = (...args) => execFileSync('git', ['-C', repo, ...args], { stdio: 'ignore' });
+    git('init', '-q', '-b', 'main');
+    git('config', 'user.email', 'gate@test.invalid');
+    git('config', 'user.name', 'gate');
+    if (name === 'clean') {
+      writeFileSync(join(repo, 'readme.txt'), 'hello\n');
+    } else {
+      const label = 'RSA PRIVATE KEY';
+      const body = `${randomBytes(48).toString('base64')}\n${randomBytes(48).toString('base64')}`;
+      writeFileSync(join(repo, 'id.pem'), `${'-----BEGIN '}${label}-----\n${body}\n${'-----END '}${label}-----\n`);
+    }
+    git('add', '-A');
+  }
+  const verdictFrom = (name, command) => {
+    const cwd = join(base, name);
+    return handle({ input: { hook_event_name: 'PreToolUse', tool_name: 'Bash', cwd, tool_input: { command } }, cwd });
+  };
+  // Main passed these lines from `clean`, and the shell committed the key in `dirty`.
+  for (const command of [
+    'if cd ../dirty; then git commit -q -m x; fi',
+    '! cd ../dirty; git commit -q -m x',
+    'noglob cd ../dirty; git commit -q -m x',
+    'nocorrect cd ../dirty; git commit -q -m x',
+  ]) {
+    assert.equal((await verdictFrom('clean', command)).decision, 'deny', command);
+  }
+  for (const command of ['cd ../clean && git commit -q -m x', 'cd ../clean || exit 1; git commit -q -m x']) {
+    const verdict = await verdictFrom('dirty', command);
+    assert.notEqual(verdict.decision, 'deny', `${command}: ${JSON.stringify(verdict)}`);
+  }
+  // Refused as on main: bash and sh stay in `dirty` and commit the key there (P3b, P3s).
+  for (const command of ['noglob cd ../clean; git commit -q -m x', 'nocorrect cd ../clean; git commit -q -m x']) {
+    assert.equal((await verdictFrom('dirty', command)).decision, 'deny', command);
+  }
+  // A git command behind a keyword, with `cd` in its message, is still scanned.
+  for (const command of ['if true; then git commit -q -m "cd fix"; fi', 'time git commit -q -m "fix cd"']) {
+    const verdict = await verdictFrom('dirty', command);
+    assert.equal(verdict.decision, 'deny', command);
+    assert.match(JSON.stringify(verdict), /private-key/, command);
+  }
 });

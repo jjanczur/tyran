@@ -285,20 +285,52 @@ gate itself computed that there is nothing to publish.
 Target determination is a **sibling** invariant, not the same one: the command
 line is walked segment by segment carrying a working directory and a `pushd`
 stack, and anything that could move the shell in a way that model cannot
-follow — `eval`, `source`, `. FILE`, `cd -`, a path needing expansion — is a
-refusal rather than an assumption.
+follow — `eval`, `source`, `. FILE`, `cd -`, a path needing expansion, a move
+the walk cannot place in time — is a refusal rather than an assumption.
 
 A `cd` that might not have run is not assumed to have run. Behind `&&`, in a
-subshell, a `{ … }` group, a pipe or the background, or into a directory that
-does not exist, it moves the walk only for the rest of its own `&&` chain, and
-any other separator ends that chain, a closing parenthesis included: `(cd x
-&& git commit)` is followed, while `false && cd x; git commit` and `(cd x) &&
-git commit` are refused, because the shell may still be where it was. Behind
+subshell or a command substitution, a pipe or the background, or into a
+directory that does not exist, it moves the walk only for the rest of its own
+`&&` chain, and any other separator ends that chain, a closing parenthesis
+included: `(cd x && git commit)` is followed, while `false && cd x; git
+commit`, `(cd x) && git commit` and `(true; cd x); git commit` are refused,
+because the shell may still be where it was. Behind
 `||` the directory is unknown at once: `a || cd x && git commit` runs the
 commit whether or not the `cd` ran. A relative `cd` on a line that sets
 `CDPATH` is refused too: `CDPATH` decides where it lands. After `chdir` the
 directory is unknown: it is `cd` in zsh and "command not found" in bash and
 sh, and the gate cannot tell which shell runs the line.
+
+A move (`cd`, `pushd`, `popd`, `chdir`) that the walk cannot place in time
+leaves the directory unknown for the rest of the line, and no later `cd` makes
+it known again. That is a move:
+
+- behind `!` or a keyword, or anywhere in a statement a keyword leads:
+  `if cd x; then git commit; fi`, and zsh's short forms `if [[ -d x ]] cd x`
+  and `repeat 2 cd x`. Keywords are not skipped, because in `if false; then
+  cd x; fi; git commit` the `cd` never ran;
+- anywhere inside an `if`, a `case`, a loop or a `{ … }` group;
+- behind `time`, a prefix that runs a program, a prefix with an option, or
+  zsh's `noglob` or `nocorrect`: `env cd x` and `nice cd x` start an external
+  `cd`, which cannot move the shell, `time` is a program rather than a keyword
+  in a POSIX `sh` such as dash, `command -p cd x` moves bash and not zsh, and
+  `noglob cd x` moves zsh while bash and sh fail with "command not found" and
+  stay where they were;
+- inside a quoted value: `bash -c '…'`, `"$(…)"`, a commit message;
+- with two directories: `cd old new` is path substitution in zsh and not in
+  bash;
+- `pushd` or `popd` with an option or a `+N`: `pushd -n x` does not move bash,
+  and `popd +1` drops an entry without moving.
+
+A line that defines a function (its body runs wherever it is called), an
+`alias` (it can rename `cd`) or a `trap` (a `DEBUG` trap runs before every
+command) is unknown from there on, and so is a line that starts a shell
+(`bash -c '…'`, `sh <<EOF`, `| zsh`) with a move anywhere after it, because
+that shell runs its own `cd`. A loop with a move anywhere in it is unknown from
+its first word, because it runs its git commands again after the move.
+`command` and `builtin` run `cd` in this shell in every shell, so the walk
+follows the `cd` behind them. The word after a keyword is read as a program, so `if true; then eval "cd x"; fi` is refused like any
+`eval`. Keywords, braces and parentheses inside a quoted value are text.
 
 `cd "$W"` is still refused, whatever set `W`: write the literal path.
 
@@ -318,6 +350,13 @@ sh, and the gate cannot tell which shell runs the line.
 - A path with `..` after a symlink: the walk resolves `..` by name, while
   `git -C` and `cd -P` resolve it through the real directory, so `git -C
   lnk/..` can land in another repository.
+- A quote mark inside a `#` comment: the walk does not read comments and takes
+  the mark for the start of a quoted value. One such comment only makes it
+  refuse more; two on a line can make it read a `cd` inside a `{ … }` group as
+  outside it, and follow it.
+- A move named through an expansion (`c=cd; $c x`), or a shell started behind
+  a wrapper the walk does not know (`timeout 5 bash -c 'cd x && git
+  commit'`).
 
 ### The same scan in CI
 

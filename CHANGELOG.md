@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.1.55 — 2026-12-07
+
+### Gates that refused harmless work, a configurable size ceiling, and the permissive profile
+
+**write-guard: escapes are decoded where they really expand.** A read-only
+`grep -E '...(x)\1...' | cut | head` was refused as if the shell would turn
+`\1` into U+0001 in a file. Measured under `/bin/sh`, bash and zsh: `\1`
+becomes U+0001 only inside `$'...'`, in a `printf` format or `%b` argument, in
+zsh's `print` and in a `tr` operand. The command is now read per statement,
+with quoting honoured: readers (`grep` family, `rg` without a separator
+option, `git grep`) are not decoded, `sed` loses only backslash-digit (a
+backreference), `printf`/`echo`/`print`/`tr` are decoded on the arguments they
+receive, and any other program, or a line with a here-doc, an unbalanced
+quote or a command substitution, is decoded whole as before.
+
+**secrets-gate: a file is counted once per commit.** `git add a b && git
+commit` counted each modified file twice (working-tree diff plus the added
+path), so two 3 MB catalogues were refused as 12 MB while the same commit in
+two commands passed. One chunk per path and content now; the staged and the
+on-disk version of one path are both scanned when they differ.
+
+**secrets-gate: `secrets.max_payload_mib`.** The 10 MiB ceiling is the
+default; `.tyran/config.yaml` may set 1..20. The top is measured end to end
+(docs/hooks.md): at 20 MiB the slowest path used under half of the deadline,
+at 24 MiB it once overran. Past the ceiling or the deadline the gate still
+refuses, and the refusal names the knob.
+
+**secrets-gate and policy-gate: `W=/path; cd "$W" && git ...`.** A literal
+assignment earlier on the same line is followed when it surely ran (its own
+statement, separators `;`, newline or `&&`, no compound command, not
+reassigned). Everything else is refused as before, and the refusal now names
+`git -C <literal path>`.
+
+**The permissive profile: `boundaries.preset: permissive`.** For a repository
+where agents are meant to change anything. The policy gate and the write
+guard stand down entirely, for every tool, actor and permission mode: the
+hooks, the policy, `.claude/settings*.json`, `.tyran/STOP`, your own path
+rules, outside-repo writes, credential reads and the push class are all
+lifted, and raw control characters are no longer refused. The secrets gate
+does not read it: every commit and push is still scanned. The key is in the
+ordinary config, so an agent may set it; the policy gate's path and
+credential refusals in the other profiles name it. Nothing changes for a repository that does not set it.
+
+**Both quote-aware walkers stop at a shell comment.** An apostrophe in a
+`#` comment no longer pairs with one in a later comment and hides the lines
+between them.
+
 ## 0.1.54 — 2026-11-22
 
 ### A file the commit's own command line writes is refused, and a directory `git add` names is scanned

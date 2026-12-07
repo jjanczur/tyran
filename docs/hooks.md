@@ -609,12 +609,15 @@ The decoding is applied where the expansion really happens, per statement of
 the command line (`commandEscapes`). Measured under `/bin/sh`, bash and zsh
 with `od -c`: `\1` becomes U+0001 inside `$'…'`, in a `printf` format or `%b`
 argument and in a `tr` operand, and nowhere else: not in double quotes, not in
-a here-doc, and not in `echo` unless a 0 leads (`\01`). So `$'…'` is decoded
-everywhere; `printf`, `echo`, `print` and `tr` are decoded on the arguments
+a here-doc, and not in `echo` unless a 0 leads (`\01`); zsh's `print` needs no
+0. So `$'…'` is decoded everywhere; `printf`, `echo`, `print` and `tr` are
+decoded on the arguments
 they receive, after quote removal (`printf 'a\\1b'` prints a backslash, and
 `printf %s` passes a notation through as text); a reader (`grep`, `egrep`,
-`fgrep`, `zgrep`, `rg`, `ag`, `ack`, `git grep`) is not decoded at all, because
-a pattern selects lines and is never printed; `sed` keeps every rule except
+`fgrep`, `zgrep`, `rg`, `git grep`) is not decoded at all, because a pattern
+selects lines and is never printed — except `rg` with a separator option
+(`--field-match-separator` and its siblings), whose value is printed with
+escapes decoded, measured; `sed` keeps every rule except
 backslash-digit, which is a backreference in every sed. Any other program is
 decoded as a whole, as before, because it may be an interpreter that expands
 escapes itself. A line the split cannot read with confidence (an unbalanced

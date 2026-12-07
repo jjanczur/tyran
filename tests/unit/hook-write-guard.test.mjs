@@ -430,6 +430,9 @@ test('RED: the contexts where the shell or a builtin really expands are still re
     [String.raw`grep "` + '`' + String.raw`printf 'a\x1bb' > f` + '`' + String.raw`" x`, 'a backquoted substitution'],
     [String.raw`grep -E 'a' f; printf 'a\x1bb' > g`, 'a writer after a reader on the same line'],
     [String.raw`perl -e 'print "\x1b"' > f`, 'an interpreter this guard does not model'],
+    [String.raw`print 'a\1b' > f`, "zsh's print expands octal without a leading 0 (measured)"],
+    [String.raw`rg --field-match-separator '\x1b' x f > out`, 'a ripgrep option whose value is printed'],
+    [String.raw`rg --context-separator='\x1b' -C1 x f > out`, 'the attached spelling of the same option'],
   ];
   for (const [command, label] of cases) {
     const verdict = judge({ tool_name: 'Bash', tool_input: { command } });

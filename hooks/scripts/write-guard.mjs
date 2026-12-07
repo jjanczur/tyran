@@ -255,7 +255,7 @@ export function decodeShellEscapes(text, { regex = ESCAPE_RE } = {}) {
  */
 const ARG_ESCAPE_RE = /\\(\\|U[0-9a-fA-F]{1,8}|u[0-9a-fA-F]{1,4}|x[0-9a-fA-F]{1,2}|[0-7]{1,3}|[eEa])/g;
 
-/** `echo` and zsh's `print` make a character from octal only behind a 0 (`\01`). */
+/** `echo` makes a character from octal only behind a 0 (`\01`); measured, zsh's `print` does not need the 0. */
 const ECHO_ESCAPE_RE = /\\(\\|U[0-9a-fA-F]{1,8}|u[0-9a-fA-F]{1,4}|x[0-9a-fA-F]{1,2}|0[0-7]{0,3}|[eEa])/g;
 
 /**
@@ -265,7 +265,14 @@ const ECHO_ESCAPE_RE = /\\(\\|U[0-9a-fA-F]{1,8}|u[0-9a-fA-F]{1,4}|x[0-9a-fA-F]{1
  * `$'...'` is still decoded in their arguments, because THE SHELL expands
  * that before the program runs.
  */
-const READERS = new Set(['grep', 'egrep', 'fgrep', 'zgrep', 'rg', 'ag', 'ack']);
+const READERS = new Set(['grep', 'egrep', 'fgrep', 'zgrep', 'rg']);
+
+/**
+ * ripgrep options whose value IS printed, with escapes decoded: measured,
+ * `rg --field-match-separator '\x1b'` writes a real ESC between fields. A
+ * line carrying one is not a reader's line.
+ */
+const RG_PRINTED_OPTIONS = /^--(context-separator|field-match-separator|field-context-separator|path-separator)(=|$)/;
 
 /** Programs that turn escape notations in their arguments into characters. */
 const EXPANDERS = new Set(['printf', 'echo', 'print', 'tr']);
@@ -363,7 +370,8 @@ function programOf(words) {
 
 /** The arguments of an expander that it really decodes, and how. */
 function expandedArgs(program, args) {
-  if (program === 'echo' || program === 'print') return { args, regex: ECHO_ESCAPE_RE };
+  if (program === 'echo') return { args, regex: ECHO_ESCAPE_RE };
+  if (program === 'print') return { args, regex: ARG_ESCAPE_RE };
   if (program === 'tr') return { args, regex: ARG_ESCAPE_RE };
   // printf: the FORMAT, and every later argument when a `%b` would decode
   // one. `-v NAME` (bash) and `--` come before the format.
@@ -401,7 +409,8 @@ export function commandEscapes(command) {
   for (const { text, ansi } of statements) {
     for (const body of ansi) out.push(...decodeShellEscapes(body, { regex: ARG_ESCAPE_RE }));
     const { program, args } = programOf(shellWords(text).words);
-    if (READERS.has(program) || program === 'git grep') continue;
+    const printsAnArgument = program === 'rg' && args.some((a) => RG_PRINTED_OPTIONS.test(a));
+    if ((READERS.has(program) && !printsAnArgument) || program === 'git grep') continue;
     if (EXPANDERS.has(program)) {
       const decoded = expandedArgs(program, args);
       for (const arg of decoded.args) out.push(...decodeShellEscapes(arg, { regex: decoded.regex }));

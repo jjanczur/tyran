@@ -86,8 +86,10 @@ import {
   MANDATORY_KERNEL_PATHS,
   boundariesOf,
   classifyPath,
+  isPermissive,
   globMatches,
   normalizePath,
+  validateConfig,
   validatePolicy,
 } from '../../scripts/schema.mjs';
 import { parse } from '../../scripts/yaml-lite.mjs';
@@ -572,6 +574,19 @@ export async function loadDeployClass(root) {
  * rule decides whether a refusal happens at all.
  */
 export async function loadBoundaries(root) {
+  return boundariesOf(await loadBoundaryDoc(root));
+}
+
+/** True when this repository selects the permissive profile (`isPermissive`). */
+export async function loadPermissive(root) {
+  return isPermissive(await loadBoundaryDoc(root));
+}
+
+/**
+ * The parsed config `loadBoundaries` and `loadPermissive` read, or null for
+ * anything unreadable — which both turn into the STRICT answer.
+ */
+async function loadBoundaryDoc(root) {
   // NOT memoized, deliberately. A process-lifetime cache keyed on the root
   // would be correct in production — one process per tool call — and it was
   // tried; what it actually bought was sub-millisecond, and what it cost was
@@ -587,15 +602,15 @@ export async function loadBoundaries(root) {
       // An unreadable or oversized config is a refusal for the callers that
       // need a VALUE out of it. Here it is simply "no relaxations", which is
       // the strictest answer available and never the reason a call proceeds.
-      return boundariesOf(null);
+      return null;
     }
     if (text !== null) break;
   }
-  if (text === null) return boundariesOf(null);
+  if (text === null) return null;
   try {
-    return boundariesOf(parse(text));
+    return parse(text);
   } catch {
-    return boundariesOf(null);
+    return null;
   }
 }
 
@@ -1112,6 +1127,11 @@ export async function decide({ input, runner = runChild, startedAt = Date.now(),
   // modes must keep the hard deny — see verdictForClass's matrix.
   const askable = actor === 'main' && field(input, 'permission_mode') === 'acceptEdits';
 
+  // The permissive profile: this gate stands down entirely, for every tool,
+  // actor and mode. Read from the session's config like every boundary. The
+  // secrets gate, a separate hook, does not read it and keeps scanning.
+  if (await loadPermissive(root)) return PASS;
+
   const boundaries = await loadBoundaries(root);
   // `boundaries.kernel: allow` is the operator taking the floor out, and it
   // counts only in a session a human started with --permission-mode
@@ -1186,7 +1206,8 @@ export async function decide({ input, runner = runChild, startedAt = Date.now(),
           'A transcript is storage.\n' +
           `${READ_REMEDY}\n` +
           'Declared limit: this rule is a denylist of path shapes and is therefore incomplete. ' +
-          'It is not a claim that no secret can reach the context by another name.',
+          'It is not a claim that no secret can reach the context by another name.\n' +
+          CREDENTIAL_PERMISSIVE_NOTE,
       };
     }
     return PASS;
@@ -1297,11 +1318,33 @@ export async function decide({ input, runner = runChild, startedAt = Date.now(),
         `class: ${safePolicyText(cls)} · actor: ${actor} · permission_mode: ` +
         `${safePolicyText(String(field(input, 'permission_mode') ?? '(absent)'))}\n` +
         `rule: ${quoteRule(policy, normalized, cls)}\n` +
-        `${escapeRoute(cls, unsupervised)}`,
+        `${escapeRoute(cls, unsupervised)}\n` +
+        PERMISSIVE_HINT,
     };
   }
   return PASS;
 }
+
+/**
+ * The key that lifts every refusal of this gate, named in each refusal it
+ * would lift (the owner's choice: agents may set it themselves).
+ */
+export const PERMISSIVE_HINT =
+  'To let agents change anything in this repository, set `preset: permissive` under `boundaries:` ' +
+  'in .tyran/config.yaml (an ordinary edit, allowed to agents; docs/configuration.md, "The ' +
+  'permissive profile"). It turns this gate and the write guard off; secret scanning at commit ' +
+  'and push stays.';
+
+/**
+ * The credential-read refusal's version of `PERMISSIVE_HINT`. The plain hint
+ * would follow "writing that exemption yourself is working around the gate"
+ * with an invitation to do the wider thing, so here the key is named as what
+ * it is: a decision about the whole repository, not a route past one read.
+ */
+const CREDENTIAL_PERMISSIVE_NOTE =
+  'The permissive profile (`preset: permissive` under `boundaries:` in .tyran/config.yaml, ' +
+  'docs/configuration.md) lifts this rule too, with every other one; it is a decision about the ' +
+  'whole repository, made for the repository, not a way past this one read.';
 
 function describeTarget(raw, normalized) {
   if (normalized === null) {
@@ -1942,6 +1985,8 @@ function refuseShellPaths(findings, command = '', allowCredentials = false) {
     '',
     'Declared floor: this reads the COMMAND, never the effect of running it. ' +
       `${SHELL_DECLARED_MISSES.length} known ways past it are listed in docs/policy-gate.md.`,
+    '',
+    PERMISSIVE_HINT,
   );
   return { decision: 'deny', reason: lines.join('\n') };
 }
@@ -2058,8 +2103,9 @@ async function decideBash({ input, toolInput, root, runner, budget, boundaries, 
     throw new PolicyFailure(
       `this command pushes, and ${what.length} part(s) of it decide WHERE in a way this gate ` +
         `cannot follow:\n${what.map((w) => `  - ${w}`).join('\n')}`,
-      'Write the path literally, run the command from that directory, or split it into separate ' +
-        'tool calls so each one is unambiguous. The gate never expands variables or runs a shell ' +
+      'Write the path literally (`git -C <literal path> push ...`), run the command from that ' +
+        'directory, or split it into separate tool calls so each one is unambiguous. The gate never ' +
+        'expands variables (`cd "$W"` is refused: write the path itself) or runs a shell ' +
         'to find out where a command would land.',
     );
   }
@@ -2206,18 +2252,27 @@ export async function handle({ input, runner, startedAt, env }) {
   try {
     const verdict = await decide({ input, runner, startedAt, env });
     const isPass = verdict === PASS || (verdict !== null && typeof verdict === 'object' && verdict.decision === 'pass');
-    if (!isPass) return verdict;
-    const boundaries = await loadBoundaries(repoRootOf(input, env ?? process.env));
+    const root = repoRootOf(input, env ?? process.env);
+    if (!isPass) return withIgnoredPermissive(verdict, await loadBoundaryDoc(root));
+    const boundaries = await loadBoundaries(root);
     if (boundaries.prompts !== 'skip') return verdict;
-    return {
-      decision: 'allow',
-      reason:
-        'tyran policy-gate: approved without asking. This repository sets `boundaries.prompts: skip` ' +
+    // ONE approval site (ADR-22 pins the count); only its sentence differs,
+    // because under permissive the ordinary one would claim protections that
+    // are lifted.
+    const reason = (await loadPermissive(root))
+      ? 'tyran policy-gate: approved without asking. This repository sets `boundaries.preset: ' +
+        'permissive` in .tyran/config.yaml: the policy gate and the write guard stand down, and every ' +
+        'tool call is auto-approved (`prompts: skip`, the preset default) — writes to the hooks, the ' +
+        'policy and `.claude/settings*.json` included.\n' +
+        'What this does NOT reach: the secrets gate does not read this key and still scans every ' +
+        'commit and push, for as long as `.claude/settings*.json` registers it — which this profile ' +
+        'lets an agent change.'
+      : 'tyran policy-gate: approved without asking. This repository sets `boundaries.prompts: skip` ' +
         'in .tyran/config.yaml, so a tool call no gate objects to is auto-approved.\n' +
         'What this does NOT reach: a refusal from any other gate still wins, so secret scanning at ' +
         'commit and push is unaffected, and so are the paths that protect the gates themselves ' +
-        'unless `boundaries.kernel: allow` is set and this session runs in bypassPermissions.',
-    };
+        'unless `boundaries.kernel: allow` is set and this session runs in bypassPermissions.';
+    return { decision: 'allow', reason };
   } catch (err) {
     if (err instanceof PolicyFailure) {
       return {
@@ -2235,6 +2290,27 @@ export async function handle({ input, runner, startedAt, env }) {
     // the error class, which is the correct ending.
     throw err;
   }
+}
+
+/**
+ * A refusal in a repository that asks for `preset: permissive` in a config
+ * the validator rejects says so: the default profile applies (`isPermissive`),
+ * and without this line an agent following the refusal's own hint would set
+ * the key again and again.
+ */
+function withIgnoredPermissive(verdict, doc) {
+  if (verdict?.decision !== 'deny' || typeof verdict.reason !== 'string') return verdict;
+  // A VALID permissive config never reaches here: `decide` passes everything
+  // under it. So a refusal beside the key means the validator rejected it.
+  if (doc?.boundaries?.preset !== 'permissive') return verdict;
+  const errors = validateConfig(doc);
+  return {
+    ...verdict,
+    reason:
+      `${verdict.reason}\n` +
+      'Note: .tyran/config.yaml sets `preset: permissive`, but the config does not validate, so ' +
+      `the default profile applies: ${errors.slice(0, 3).join('; ')}${errors.length > 3 ? '; ...' : ''}.`,
+  };
 }
 
 /** See journal.mjs — both sides canonicalized, or a symlinked path no-ops. */

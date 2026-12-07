@@ -62,12 +62,15 @@
  * It is never interpolated into another command and never expanded.
  */
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { realpathSync, statSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve as resolvePath, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { SECRETS_MAX_PAYLOAD_MIB, secretsSettings } from '../../scripts/schema.mjs';
+import { parse as parseYaml } from '../../scripts/yaml-lite.mjs';
 import { PASS, field, main, runGate } from './hook-io.mjs';
 
 /** This gate's own budget, half the `timeout` its hooks.json entry declares. */
@@ -100,6 +103,11 @@ export const GIT_BUDGET_MS = 2000;
  * Past it the gate REFUSES rather than scanning a prefix: a partial scan that
  * reports nothing is indistinguishable from a clean one, which is the defect
  * this whole file exists to remove.
+ *
+ * This is the DEFAULT. A repository may raise it to 20 MiB with
+ * `secrets.max_payload_mib` in `.tyran/config.yaml` (`payloadCeiling`); the
+ * top is what the deadline above can really scan, measured end to end, and
+ * the resolver lives in `scripts/schema.mjs` (`secretsSettings`).
  */
 export const MAX_PAYLOAD_BYTES = 10 * 1024 * 1024;
 
@@ -107,7 +115,7 @@ export const MAX_PAYLOAD_BYTES = 10 * 1024 * 1024;
 export const MAX_COMMAND_BYTES = 128 * 1024;
 
 /** Output kept from a child. Diagnostics only; never part of a refusal. */
-const MAX_CHILD_OUTPUT_BYTES = MAX_PAYLOAD_BYTES + 1024 * 1024;
+const MAX_CHILD_OUTPUT_BYTES = SECRETS_MAX_PAYLOAD_MIB * 1024 * 1024 + 1024 * 1024;
 
 /** Findings named individually in a refusal before we stop repeating. */
 const MAX_FINDINGS_SHOWN = 10;
@@ -901,11 +909,32 @@ export class ScanFailure extends Error {
   }
 }
 
+/** True when a separator run ends an `&&` chain: `;`, a newline, `||`, a pipe or a background `&`. */
+function endsChain(run) {
+  const rest = run.replace(/[ \t]/g, '').replace(/&>>?|>>?&?|<&?|>\|/g, '');
+  return rest !== '' && rest !== '&&';
+}
+
+/** True when a separator run puts the statement before it in a subshell: a pipe or a background `&`. */
+function forks(run) {
+  const rest = run.replace(/[ \t]/g, '').replace(/&>>?|>>?&?|<&?|>\|/g, '').replace(/&&|\|\|/g, '');
+  return /[|&]/.test(rest);
+}
+
+/** True when `path` is a directory now; a `cd` into anything else fails and leaves the shell where it was. */
+function isDirectory(path) {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 const UNMODELLABLE_REMEDY =
   'The gate never expands variables, globs or command substitutions, and never runs a shell to ' +
   'find out where a command would land — that is what keeps a model-written command line out of ' +
-  'a shell. Write the path literally, run the command from that directory, or split it into ' +
-  'separate tool calls so each one is unambiguous.';
+  'a shell. Write the path literally (`git -C <literal path> commit ...`), run the command from that ' +
+  'directory, or split it into separate tool calls so each one is unambiguous.';
 
 /**
  * `--force-with-lease=<ref>:<full object name>`. Group 1 is the flag and ref,
@@ -971,10 +1000,27 @@ export function planCommand(command, startDir) {
    * read here; a NEW file they create is caught where `git add` names it.
    */
   const written = [];
+  /**
+   * A `cd`/`pushd`/`popd` that might not have run: behind `&&` or `||`, in a
+   * pipe or a group, in the background, or into a directory that does not
+   * exist. Inside its own `&&` chain the walk is right either way (what
+   * follows runs only if it ran); once the chain ends, it is not.
+   */
+  let moveMayNotHaveRun = false;
+  /** Set when such a chain has ended: the directory of what follows is not known. */
+  let cwdUnknown = false;
+  /** `CDPATH` named on the line decides where a relative `cd` lands. */
+  const cdpathOnLine = /\bCDPATH\b/.test(String(command));
 
-  for (const { text: segment, before } of splitSegmentsWithSeparators(command)) {
+  const segments = splitSegmentsWithSeparators(command);
+  for (let n = 0; n < segments.length; n++) {
+    const { text: segment, before } = segments[n];
     const raw = tokensOf(segment);
     if (raw.length === 0) continue;
+    if (moveMayNotHaveRun && endsChain(before)) {
+      moveMayNotHaveRun = false;
+      cwdUnknown = true;
+    }
 
     // The first word after an output redirection is a file, not a command. A
     // target that needs expansion (`> "$LOG"`) cannot be resolved, and is
@@ -1040,6 +1086,21 @@ export function planCommand(command, startDir) {
 
     // ---- directory movement ------------------------------------------------
     const move = basename(program);
+    // Run in this shell, for certain: first in its statement, not in a pipe,
+    // a group or the background.
+    const surelyRuns = /^[;\n\r]*$/.test(before) && !forks(segments[n + 1]?.before ?? '');
+    if ((move === 'cd' || move === 'pushd' || move === 'popd') && !surelyRuns) moveMayNotHaveRun = true;
+    // Behind `||` the move runs only if what came before FAILED, and
+    // `a || cd x && git commit` groups as `(a || cd x) && git commit`: the
+    // git runs either way, so even the rest of the chain is somewhere unknown.
+    if ((move === 'cd' || move === 'pushd' || move === 'popd') && before.includes('||')) cwdUnknown = true;
+    // `chdir` is `cd` in zsh and "command not found" in bash and sh, where
+    // the shell stays put. The gate cannot know which shell runs the line, so
+    // the directory of what follows is unknown in every one.
+    if (move === 'chdir') {
+      cwdUnknown = true;
+      continue;
+    }
     if (move === 'cd' || move === 'pushd') {
       // `-` has to be admitted here: filtering every token that starts with a
       // dash made the `cd -` branch below unreachable, so a guard that reads
@@ -1052,10 +1113,21 @@ export function planCommand(command, startDir) {
       } else if (arg === '-') {
         unmodellable.push({ what: '`cd -` returns to a directory this gate never saw' });
       } else if (!isLiteralPath(arg)) {
-        unmodellable.push({ what: `\`${move}\` names a directory that needs shell expansion` });
+        unmodellable.push({
+          what:
+            `\`${move}\` names a directory that needs shell expansion, and this gate never expands ` +
+            'one; write the path literally, or name the repository with ' +
+            '`git -C <literal path>` instead',
+        });
+      } else if (cdpathOnLine && !isAbsolute(arg) && !/^\.\.?(\/|$)/.test(arg)) {
+        unmodellable.push({
+          what: `\`CDPATH\` on this line decides where \`${move} ${arg}\` lands; name the repository with \`git -C <literal path>\` instead`,
+        });
       } else {
         if (move === 'pushd') stack.push(cur);
         cur = resolvePath(cur, arg);
+        if (!isDirectory(cur)) moveMayNotHaveRun = true;
+        else if (surelyRuns && isAbsolute(arg)) cwdUnknown = false;
       }
       continue;
     }
@@ -1067,6 +1139,15 @@ export function planCommand(command, startDir) {
 
     // ---- which repository this segment would touch --------------------------
     const hasGit = raw.some(isGitProgram);
+    if (cwdUnknown && hasGit) {
+      unmodellable.push({
+        what:
+          'a `cd` earlier on this line may not have run (a failed command before it skips it, or its ' +
+          'directory does not exist yet), or a `chdir` (zsh only) moved the shell, so this git ' +
+          'command\'s directory is not known; name the repository with `git -C <literal path>` ' +
+          'instead, or run the commands in separate calls',
+      });
+    }
     const repoDir = (dashC, flagWords, gitDir, workTree) => {
       let at = cur;
       // `-C` may repeat, each relative to the previous one (git's own rule).
@@ -1918,8 +1999,39 @@ function newlineCount(buffer) {
   return n;
 }
 
+const CEILING_KNOB = `\`secrets.max_payload_mib\` in .tyran/config.yaml, at most ${SECRETS_MAX_PAYLOAD_MIB}`;
+
+/** The size ceiling when the repository sets none, and how a refusal names it. */
+const DEFAULT_CEILING = Object.freeze({
+  bytes: MAX_PAYLOAD_BYTES,
+  where: `the default; a human or an agent can raise it with ${CEILING_KNOB}`,
+});
+
+/**
+ * The size ceiling for a commit or push in `repo`, from that repository's own
+ * `.tyran/config.yaml` (the repository the command writes to, not the
+ * session's directory). Anything that cannot be read — no file, a file past
+ * 64 KiB, YAML the parser rejects, a value the schema rejects — is the
+ * default: the knob only ever moves the ceiling where a human can read it.
+ */
+export async function payloadCeiling(repo) {
+  let doc = null;
+  try {
+    const path = join(repo, '.tyran', 'config.yaml');
+    if ((await stat(path)).size <= 64 * 1024) doc = parseYaml(await readFile(path, 'utf8'));
+  } catch {
+    doc = null;
+  }
+  const settings = secretsSettings(doc);
+  if (!settings.fromConfig) return DEFAULT_CEILING;
+  return Object.freeze({
+    bytes: settings.maxPayloadBytes,
+    where: `${settings.maxPayloadMib} MiB from ${CEILING_KNOB}`,
+  });
+}
+
 /** Read a file for scanning, size-checked first (`docs/hooks.md`). */
-async function readFileBounded(path) {
+async function readFileBounded(path, ceiling) {
   let info;
   try {
     info = await stat(path);
@@ -1931,9 +2043,9 @@ async function readFileBounded(path) {
     );
   }
   if (!info.isFile()) return Buffer.alloc(0);
-  if (info.size > MAX_PAYLOAD_BYTES) {
+  if (info.size > ceiling.bytes) {
     throw new ScanFailure(
-      `${JSON.stringify(shortPath(path))} is ${info.size} bytes, past what this gate can scan`,
+      `${JSON.stringify(shortPath(path))} is ${info.size} bytes, past the ${ceiling.bytes} this gate scans (${ceiling.where})`,
       'the gate refuses rather than skipping a file it cannot read whole',
     );
   }
@@ -1963,7 +2075,7 @@ async function readFileBounded(path) {
  * never completes. That is the failure mode `DLUG-E3.md` calls the only way
  * this gate realistically dies: it blocks the first push and gets uninstalled.
  */
-async function assertPayloadFits(repo, shas, { runner, budget, what }) {
+async function assertPayloadFits(repo, shas, { runner, budget, what, ceiling }) {
   const sized = await git(['-C', repo, 'cat-file', '--batch-check'], {
     runner,
     timeoutMs: budget(GIT_BUDGET_MS),
@@ -1987,9 +2099,9 @@ async function assertPayloadFits(repo, shas, { runner, budget, what }) {
     }
     total += size;
   }
-  if (total > MAX_PAYLOAD_BYTES) {
+  if (total > ceiling.bytes) {
     throw new ScanFailure(
-      `this would publish ${total} bytes in ${lines.length} object(s), past the ${MAX_PAYLOAD_BYTES} this gate can scan inside its budget`,
+      `this would publish ${total} bytes in ${lines.length} object(s), past the ${ceiling.bytes} this gate can scan inside its budget (${ceiling.where})`,
       'commit or push in smaller steps. For a push that means naming a NARROWER refspec — ' +
         '`git push <remote> <older-commit>:refs/heads/<branch>` publishes only up to that commit — ' +
         'and repeating until the branch is up to date. The gate refuses rather than scanning a ' +
@@ -2005,29 +2117,40 @@ async function assertPayloadFits(repo, shas, { runner, budget, what }) {
   }
 }
 
-async function addBlobs(repo, entries, add, { runner, budget }) {
-  const unique = new Map();
-  for (const e of entries) if (!unique.has(e.sha)) unique.set(e.sha, e.path);
-  if (unique.size === 0) return;
-  await assertPayloadFits(repo, [...unique.keys()], {
+async function addBlobs(repo, entries, add, { runner, budget, ceiling }) {
+  // EVERY path a blob is published under, not the first one. A path
+  // allowlist skips a file by its path (`scanTree`), so the same bytes under
+  // `__tests__/k.pem` and `src/k.pem` kept only the first in sort order and
+  // published the copy in `src/` unscanned (review of 522f420, S-5). Each
+  // object is still read once; it is sized and scanned once per path.
+  const pathsBySha = new Map();
+  for (const e of entries) {
+    const paths = pathsBySha.get(e.sha) ?? [];
+    if (!paths.includes(e.path)) paths.push(e.path);
+    pathsBySha.set(e.sha, paths);
+  }
+  if (pathsBySha.size === 0) return;
+  const shas = [...pathsBySha.keys()];
+  await assertPayloadFits(repo, shas.flatMap((sha) => pathsBySha.get(sha).map(() => sha)), {
     runner,
     budget,
     what: 'the objects this command would publish',
+    ceiling,
   });
   const out = await git(['-C', repo, 'cat-file', '--batch'], {
     runner,
     timeoutMs: budget(CHILD_BUDGET_MS),
     binary: true,
-    input: [...unique.keys()].join('\n') + '\n',
+    input: shas.join('\n') + '\n',
     what: 'reading the objects this command would publish',
   });
-  const paths = [...unique.values()];
   const records = parseCatFileBatch(out);
-  assertComplete(records.length, unique.size, 'reading object contents');
+  assertComplete(records.length, shas.length, 'reading object contents');
   records.forEach((rec, i) => {
     // Trees and gitlinks carry a path too (a directory name, a submodule
     // name). Only a blob is file content.
-    if (rec.type === 'blob') add(paths[i] ?? rec.sha, rec.body);
+    if (rec.type !== 'blob') return;
+    for (const path of pathsBySha.get(shas[i])) add(path ?? rec.sha, rec.body);
   });
 }
 
@@ -2117,10 +2240,22 @@ async function assertNoSameCommandWrites(target, { runner, budget }) {
  * here rather than merely patched: `*.pem binary` cannot hide a payload the
  * gate reads as an object.
  */
-export async function buildPayload(target, extraFiles, { runner, budget }) {
+export async function buildPayload(target, extraFiles, { runner, budget, ceiling = DEFAULT_CEILING }) {
   const chunks = [];
+  // One path with one content is scanned and counted ONCE. The sources below
+  // overlap: a modified file that `git add` names is both a working-tree diff
+  // entry and an added path, a staged file named again is both an index blob
+  // and a disk read, and an untracked file named beside `-A` is listed twice.
+  // Counted twice, two 3 MB catalogues committed on one line were refused as
+  // 12 MB while the same commit as two commands passed. The key is the label
+  // AND the bytes: the staged and the on-disk version of one path can differ,
+  // and then both are scanned, because the commit may take either.
+  const seen = new Set();
   const add = (label, body) => {
     if (body.length === 0) return;
+    const key = `${label}\0${createHash('sha256').update(body).digest('hex')}`;
+    if (seen.has(key)) return;
+    seen.add(key);
     chunks.push({ label, body });
   };
 
@@ -2214,26 +2349,26 @@ export async function buildPayload(target, extraFiles, { runner, budget }) {
           runner, timeoutMs: budget(GIT_BUDGET_MS), what: 'listing untracked files under a directory `git add` names',
         });
         for (const p of String(listed).split('\0').filter((x) => x !== '')) {
-          add(repoLabel(target.dir, join(target.dir, p)), await readFileBounded(join(target.dir, p)));
+          add(repoLabel(target.dir, join(target.dir, p)), await readFileBounded(join(target.dir, p), ceiling));
         }
         continue;
       }
-      add(repoLabel(target.dir, abs), await readFileBounded(abs));
+      add(repoLabel(target.dir, abs), await readFileBounded(abs, ceiling));
     }
     if (target.includeUntracked) {
       const listed = await git(['-C', target.dir, 'ls-files', '-z', '--others', '--exclude-standard'], {
         runner, timeoutMs: budget(GIT_BUDGET_MS), what: 'listing untracked files',
       });
       for (const path of String(listed).split('\0').filter((p) => p !== '')) {
-        add(path, await readFileBounded(join(target.dir, path)));
+        add(path, await readFileBounded(join(target.dir, path), ceiling));
       }
     }
     // `git diff --raw` reports an all-zero sha for a working-tree file, whose
     // content therefore comes from disk rather than from the object store.
     for (const entry of wanted.filter((e) => /^0+$/.test(e.sha))) {
-      add(entry.path, await readFileBounded(join(target.dir, entry.path)));
+      add(entry.path, await readFileBounded(join(target.dir, entry.path), ceiling));
     }
-    await addBlobs(target.dir, wanted.filter((e) => !/^0+$/.test(e.sha)), add, { runner, budget });
+    await addBlobs(target.dir, wanted.filter((e) => !/^0+$/.test(e.sha)), add, { runner, budget, ceiling });
   }
 
   // A push that only deletes remote refs sends no objects (`isDeletionOnly`),
@@ -2254,25 +2389,46 @@ export async function buildPayload(target, extraFiles, { runner, budget }) {
       const listed = await git(['-C', target.dir, 'rev-list', '--objects', ...range], {
         runner, timeoutMs: budget(GIT_BUDGET_MS), what: 'listing the objects this push would publish',
       });
+      const listedHere = [];
       for (const line of String(listed).split('\n')) {
         const space = line.indexOf(' ');
         if (space === -1) continue; // a commit, which carries no path
-        objects.push({ sha: line.slice(0, space), path: line.slice(space + 1) });
+        listedHere.push({ sha: line.slice(0, space), path: line.slice(space + 1) });
+      }
+      objects.push(...listedHere);
+      // `rev-list --objects` names each object ONCE, under the first path it
+      // met. The same bytes under an allowlisted path and a normal one were
+      // then scanned only under the first (review of 522f420, S-5), so every
+      // path a new object takes in the pushed commits is listed as well.
+      const fresh = new Set(listedHere.map((o) => o.sha));
+      if (fresh.size > 0) {
+        const changes = await git(
+          ['-C', target.dir, 'log', '--raw', '--no-abbrev', '--no-renames', '--root', '-m', '-z', '--format=', ...range],
+          { runner, timeoutMs: budget(GIT_BUDGET_MS), what: 'listing the paths this push would publish' },
+        );
+        // `-z`: `:<mode> <mode> <sha> <sha> <status>` NUL `<path>` NUL, per change.
+        const fields = String(changes).split(String.fromCharCode(0));
+        for (let k = 0; k + 1 < fields.length; k++) {
+          const m = /^:\d+ \d+ [0-9a-f]+ ([0-9a-f]+) [A-Z]/.exec(fields[k].replace(/^\n+/, ''));
+          if (m === null) continue;
+          if (fresh.has(m[1])) objects.push({ sha: m[1], path: fields[k + 1] });
+          k++;
+        }
       }
     }
-    await addBlobs(target.dir, objects, add, { runner, budget });
+    await addBlobs(target.dir, objects, add, { runner, budget, ceiling });
   }
 
   for (const file of extraFiles) {
     // Uploaded from disk and possibly in no commit at all, so no amount of
     // scanning git objects would ever see it.
-    add(file.shown, await readFileBounded(file.path));
+    add(file.shown, await readFileBounded(file.path, ceiling));
   }
 
   const { bytes, map } = assemble(chunks);
-  if (bytes.length > MAX_PAYLOAD_BYTES) {
+  if (bytes.length > ceiling.bytes) {
     throw new ScanFailure(
-      `this would publish ${bytes.length} bytes, past the ${MAX_PAYLOAD_BYTES} this gate can scan inside its budget`,
+      `this would publish ${bytes.length} bytes, past the ${ceiling.bytes} this gate can scan inside its budget (${ceiling.where})`,
       'commit or push in smaller steps. The gate refuses rather than scanning a prefix: a partial ' +
         'scan that reports nothing looks exactly like a clean one.',
     );
@@ -2917,7 +3073,8 @@ export async function decide({ input, cwd, runner = runChild, startedAt = Date.n
           ? { found: [], args: [] }
           : await suppression(resolved.dir, { runner, timeoutMs: budget(GIT_BUDGET_MS) });
       suppressed.push(...supp.found);
-      const payload = await buildPayload(resolved, index === 0 ? plan.extraFiles : [], { runner, budget });
+      const ceiling = resolved === null ? DEFAULT_CEILING : await payloadCeiling(resolved.dir);
+      const payload = await buildPayload(resolved, index === 0 ? plan.extraFiles : [], { runner, budget, ceiling });
       totalBytes += payload.bytes.length;
       // With a TRACKED config, every chunk that can be a file in a tree is
       // scanned under its own path, so the config's path allowlists apply

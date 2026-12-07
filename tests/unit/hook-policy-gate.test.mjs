@@ -611,6 +611,20 @@ test('deploy: a command that cannot be modelled refuses rather than assuming', a
   }
 });
 
+test('deploy: a directory held in a variable is never followed, even one set on the same line', async () => {
+  // A first version followed `W=/path; cd "$W"`; review found shell-maintained
+  // names (`_`, `SECONDS`), arithmetic reassignment and a directory moved on
+  // the same line, so the owner removed the feature: as on main, the push is
+  // refused as unreadable, and the refusal names the spelling that works.
+  const dir = withClass(repoWithRemote(), 'P1');
+  for (const command of [`W=${dir}; cd "$W" && git push origin feature/x`, 'cd "$TARGET" && git push origin feature/x']) {
+    const got = await ask(bashInput(command, dir), dir);
+    assert.equal(got.decision, 'deny', command);
+    assert.match(got.reason, /cannot follow/, command);
+    assert.match(got.reason, /git -C/, command);
+  }
+});
+
 test('deploy: a Bash call with no push is not the deployment class business', async () => {
   const dir = withClass(repoWithRemote(), 'P1');
   for (const command of ['npm test', 'git commit -m x', 'git status', 'ls -la']) {

@@ -235,11 +235,64 @@ to `gitleaks stdin`, and the scanner reports how many it read; if that is not
 exactly the number sent, the gate refuses. A zero is only accepted when the
 gate itself computed that there is nothing to publish.
 
-Target determination is a **sibling** invariant, not the same one: the command
-line is walked segment by segment carrying a working directory and a `pushd`
-stack, and anything that could move the shell in a way that model cannot
-follow — `eval`, `source`, `. FILE`, `cd -`, a path needing expansion — is a
-refusal rather than an assumption.
+Target determination is a **sibling** invariant, not the same one, and a
+bounded one. The command line is walked segment by segment carrying a working
+directory and a `pushd` stack. The walk follows a `cd`, `pushd` or `popd` that
+is the first word of its statement (after `VAR=value` assignments and wrapper
+words such as `command`, `builtin`, `sudo` or `env`) and names one literal
+directory; how far depends on what joins it to the line, below. An absolute
+`cd` that surely ran makes the directory known again. Where the first word of
+a statement moves the shell in a way the walk does not model — `eval`,
+`source`, `. FILE`, `cd -`, a bare `cd`, a path needing expansion — the gate
+refuses rather than assumes. Outside that shape there is no guarantee: a move
+the walk does not recognise as one leaves the walk where it was, and the gate
+scans that directory. The known gaps below are examples, not a complete list.
+
+A `cd` that might not have run is not assumed to have run. Behind `&&`, in a
+subshell, a `{ … }` group, a pipe or the background, or into a directory that
+does not exist, it moves the walk only for the rest of its own `&&` chain, and
+any other separator ends that chain, a closing parenthesis included: `(cd x
+&& git commit)` is followed, while `false && cd x; git commit` and `(cd x) &&
+git commit` are refused, because the shell may still be where it was. Behind
+`||` the directory is unknown at once: `a || cd x && git commit` runs the
+commit whether or not the `cd` ran. A relative `cd` on a line that sets
+`CDPATH` is refused too: `CDPATH` decides where it lands. After `chdir` the
+directory is unknown: it is `cd` in zsh and "command not found" in bash and
+sh, and the gate cannot tell which shell runs the line.
+
+`cd "$W"` is still refused, whatever set `W`: write the literal path.
+
+**Known gaps of the directory walk** — examples, not a complete list; each
+passes, as on main:
+
+- A `cd` that is not the first word of its statement is not followed: behind
+  `!` (`! cd x; git commit`), behind a keyword (`if cd x; then git commit;
+  fi`, `if true; then cd x; fi; git commit`), or behind zsh's `noglob` or
+  `nocorrect` (`noglob cd x; git commit`, which moves zsh). The walk stays
+  where it was and the gate scans that directory, while the commit lands in
+  `x`.
+- A `cd` behind a wrapper that runs a program (`env cd x`, `nice cd x`) is
+  followed, though it starts an external `cd` and the shell does not move.
+- A shell started on the line (`bash -c '…'`): the walk reads the text inside
+  the quotes as if this shell ran it. A `cd` there after a separator is
+  followed as if it moved this shell, so `bash -c 'true; cd x'; git commit`
+  scans `x` while the commit lands where the line was; a `cd` right after the
+  opening quote is not seen, so `bash -c 'cd x && git commit'` scans the
+  directory the line was in while the commit lands in `x`.
+- A directory moved, re-created or made unreadable earlier on the same line
+  (`mv clean gone; cd clean; git commit`): the walk looks at it when the hook
+  runs, not when the `cd` does.
+- A file-system change after the `cd` (`cd clean && mv .git ../x && git
+  commit`): the commit can land in the repository above.
+- `CDPATH` from the environment: only a `CDPATH` set on the line is seen.
+- A program that runs text before the `cd` (`rg --pre`, `git fetch
+  --upload-pack`, `git push --receive-pack`, a script) can do any of the above.
+- A redirection into `.git` earlier on the line (a gitfile, `.git/index`,
+  `objects/info/alternates`) changes which repository or index the commit
+  uses.
+- A path with `..` after a symlink: the walk resolves `..` by name, while
+  `git -C` and `cd -P` resolve it through the real directory, so `git -C
+  lnk/..` can land in another repository.
 
 ### The same scan in CI
 
@@ -514,6 +567,31 @@ fingerprint in a **tracked** `.gitleaksignore`, or agree a **tracked**
   therefore has no smaller step: measured on a real project, one ordinary
   commit of screenshots carried 43,816,053 bytes. For that case the gate has no
   way forward to offer and says so.
+
+  **The ceiling is configurable up to 20 MiB** (`secrets.max_payload_mib` in
+  `.tyran/config.yaml`, read from the repository the command writes to; the
+  default stays 10 MiB). The top is a measurement, not a preference: end to
+  end through `handle()` on this machine (Apple M5 Pro, 15 cores, load
+  average 17-38 from other work), realistic JSON catalogues and TypeScript in
+  3 MiB files, three runs each, milliseconds:
+
+  | payload | commit, stdin | push, stdin | path scan (tracked `.gitleaks.toml`) | path scan whose accounting fails, redone over stdin |
+  |---|---|---|---|---|
+  | 10 MiB | 2439-3259 | 2432-2851 | 1114-1134 | 3648-4128 |
+  | 20 MiB | 5168-5824 | 4976-5431 | 1267-1288 | 5794-6612 |
+  | 24 MiB | 6410-7050 | 6984-8239 | | 7227-14448 |
+  | 32 MiB | 8535-9243 | 7830-8526 | 1553-1609 | 15227-21857 |
+
+  The gate may spend about 13.8 s (`DEADLINE_MS` 15 s less its margin). At
+  32 MiB the slowest path overran it on every run and at 24 MiB once; at
+  20 MiB it used under half. An independent review on the same machine
+  measured 7.8-8.1 s at 19.5 MiB of TypeScript-shaped text, and text dense
+  with secret-like keywords ran past the deadline at 9.5 MiB already (main's
+  default) — "under half" holds for catalogue-like text, not for every
+  payload. So 20, with the deadline and the 30 s
+  registration unchanged. A slower machine than this one meets the deadline
+  sooner, and the deadline refuses: raising the knob can cost a refusal,
+  never a partial scan.
 - **A scan that overruns refuses and does not read its partial report.**
 - **Every child runs in its own process group** and the group is killed on
   overrun. The earlier version killed only the direct child, and a surviving
@@ -534,6 +612,10 @@ only once you have shown it red by removing the mechanism it defends.
 Refuses a tool call whose input carries a raw control, bidi or invisible
 character. The second layer of ADR-19: the CI scanner catches these AFTER the
 write, on another machine; this catches them at the moment of the write.
+
+Off in a repository that selects the permissive profile
+(`boundaries.preset: permissive`, see configuration.md): the guard reads the
+profile the way the policy gate does and passes every call.
 
 Registered for `Write|Edit|NotebookEdit|Bash`. The first three are the
 platform's OWN enumeration of the tools whose input adds file content,
@@ -572,6 +654,52 @@ $ od -c payload.txt
 escape notation that decodes to a forbidden code point (`\U000E0041`, `\x1b`,
 `\u202e`, octal, `$'…'`, `printf`, `echo -e`) is refused. `\n` and `\t` are
 not, because they decode to LF and TAB, which the rule calls legal text.
+
+By default the whole command line is decoded, and anything in it that
+decodes to a forbidden code point is refused. Measured under `/bin/sh`, bash
+and zsh with `od -c`, that over-refuses one common case: `\1` becomes U+0001
+only inside `$'…'`, in a `printf` format or `%b` argument and in a `tr`
+operand — never in a `grep` pattern, where it is a backreference. So one
+narrow shape of line is read per statement instead (`commandEscapes`), and
+ONLY that shape; a false refusal costs a rephrasing, a false pass puts a
+control character in a file. A line is read per statement only when all of
+these hold:
+
+- the split is certain: no command or process substitution, here-doc,
+  comment, unbalanced quote, subshell, `{ … }` group, function body, brace
+  expansion or `$'…'` (a redirection's `&` or `|`, as in `2>&1`, is not a
+  separator);
+- no `$_`, which hands one statement's last argument to the next;
+- every statement starts with a bare program from a fixed list — the readers
+  `grep`, `egrep`, `fgrep`, `rg`, read-only `git` subcommands (`grep`, `diff`,
+  `log`, `show`, `status`, `ls-files`, `blame`), a plain `sed`, the expanders
+  `printf`, `echo`, `print`, `tr`, and `cat`, `head`, `tail`, `wc`, `sort`,
+  `uniq`, `cut`, `nl`, `ls`, `cd`, `pwd`, `true`, `false`, `test`, `[` —
+  behind nothing but a locale assignment (`LC_ALL=C`). So a shell, an
+  interpreter, `eval`, `xargs`, `read`, `alias`, a function, a wrapper
+  (`command`, `env`, `sudo`, …), an assignment, a `./grep` or `/usr/bin/grep`
+  puts the line back to whole-line decoding;
+- `git grep` has no `-O` / `--open-files-in-pager`, `rg` no `--pre` or
+  `--hostname-bin`, `sort` no `--compress-program`;
+- every `sed` script is given on the line (no `-f`) and holds only `s///`
+  with flags among `g p i I m M` and digits (never `e`, never `w`), and the
+  commands `p d P D n N h H g G x = q Q` and `{ }` — no `e`, `w`, `r`, `a`,
+  `i`, `c`, `y`; no option after an operand.
+
+Any other line is decoded whole, and the value of each `$'…'` in it is
+decoded once more, wherever it stands (inside a subshell, before a comment,
+after a here-doc), because it can be a notation again (`$'\\x1b'` hands
+printf the notation `\x1b`). In a line read per statement, a reader's
+arguments are not decoded — except `rg` with a separator option (`--field-match-separator`
+and its siblings), whose value is printed with escapes decoded, measured;
+`sed` keeps every rule except backslash-digit, a backreference in every sed;
+`printf` decodes only its format when the format is plainly the first word
+(a single literal, nothing before it, nothing glued to it) and holds only
+conversions that print their argument as it is (`%s`, `%d`, `%c`, …), and is
+decoded whole otherwise (`%b`, `%1$s`, `-v`, `--`, a redirection first);
+`echo`, `print` and `tr` decode the arguments they receive, after quote
+removal, with the octal rule each one has (`echo` needs a leading 0, zsh's
+`print` does not). Every other program on the list is decoded whole.
 
 **It is a denylist, so it is a FLOOR and not a ceiling.**
 `ESCAPE_DECLARED_MISSES` in the guard enumerates what still gets through, and

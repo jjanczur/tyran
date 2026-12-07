@@ -93,6 +93,13 @@ board:                     # OPTIONAL, and the one block that defaults ON.
                            # autonomy policy. false serves the page read-only
   open: false              # true also launches a browser EVERY session
 
+secrets:                   # OPTIONAL. The secrets gate's size ceiling for ONE
+  max_payload_mib: 10      # commit or push, in MiB. Default 10, at most 20:
+                           # what its deadline can really scan, measured end
+                           # to end (docs/hooks.md, "Costs that are
+                           # deliberate"). Past it, or past the deadline, the
+                           # gate still REFUSES; it never scans a prefix.
+
 pricing:                   # OPTIONAL. The spend ledger (see the Spend page).
   rate_card: 'list-2026-08'  # free label; it travels with every amount
   models:                    # dollars per MILLION tokens; all four required
@@ -279,7 +286,8 @@ screen patches keys that already exist and deliberately will not invent them.
 | `kernel` | `refuse` | `allow` | **in a session started with `--permission-mode bypassPermissions` only**: the floor below is gone. Agents may edit `hooks/**`, `.tyran/policies/**`, `.claude/settings*.json` and `.tyran/STOP`, and every path class in your policy, from any tool. In every other mode this key does nothing |
 | `prompts` | `ask` | `skip` | Claude Code stops prompting for calls no gate objects to. This is the one that people mean by "skip permissions" |
 
-`preset:` sets all of them but `kernel` at once. `strict` is the default;
+`preset:` sets all of them but `kernel` at once (`permissive`, below, is a
+different thing: it switches the gate off). `strict` is the default;
 `open` is the loose column, top to bottom, with `kernel` left at `refuse` —
 so a repo that said `open` before `kernel` existed did not gain it by
 updating:
@@ -342,6 +350,67 @@ What it still leaves: secret scanning at commit and push, the credential read
 rule unless `credentials: allow`, paths outside the repository unless
 `outside_repo: allow`, and push checks unless `push: allow`. The other hooks
 do not read this block.
+
+### The permissive profile
+
+For a repository where agents are meant to change anything:
+
+```yaml
+boundaries:
+  preset: permissive
+```
+
+It counts only in a config the validator accepts (`profile:`, `tiers:` and
+the rest valid, no flag beside the preset). A config with an error anywhere is
+read as the default profile, never as this one.
+
+**Everything it lifts**, for every actor (subagents included), every tool and
+every permission mode (bypassPermissions is not required):
+
+- writes to `hooks/**`, the hook registry and the gates' own code;
+- writes to `.tyran/policies/**`, the policy itself;
+- writes to `.claude/settings.json` and `.claude/settings.local.json` — so an
+  agent can turn hooks off there (`disableAllHooks`, or by removing the
+  registration), **the secrets gate included**;
+- writes to `~/.claude/settings.json` and anything else outside the
+  repository, other repositories included: their `hooks/`, their policy and
+  their `.tyran/STOP`, even when they use the default profile. The profile is
+  read from the session's repository, not the target's;
+- `.tyran/STOP`, the brake: writable and deletable;
+- every `GATED` and `KERNEL` rule of your own policy (`.claude/agents/**`,
+  `CLAUDE.md`, ...);
+- reads of credential-shaped files (`.env`, `~/.ssh/*`, `~/.aws/credentials`),
+  by Read and from the shell;
+- the deployment class on `git push`: a push to `main` or production and the
+  deletion of a remote branch;
+- the policy gate's fail-closed refusals (a policy that does not parse, a push
+  target it cannot follow, a path it cannot resolve);
+- **Claude Code's own permission prompt, for every tool call**: the preset
+  implies `prompts: skip`, so the policy gate auto-approves each call. Set
+  `prompts: ask`, the one key allowed beside it, to keep the prompt;
+- the **write guard**: raw control, bidi and invisible characters, and escapes
+  a shell would expand into them, are no longer refused in any tool.
+
+**What stays:** the **secrets gate**. It does not read `boundaries:`, so every
+commit and push is still scanned for secrets, and its unconditional refusals
+(`--no-verify`, `core.hooksPath`, a force push without a lease, `kill -9`)
+still apply. That holds per call, not as a lock: because the list above
+includes `.claude/settings*.json`, an agent can switch the secrets gate off
+too, in one auto-approved call. The evidence, retro and usage gates do not
+refuse edits and do not read this block either.
+
+**Who can switch it on:** anyone who can edit `.tyran/config.yaml`, which is
+class `AUTO` — agents included, subagents included, and nothing journals the
+switch. That is the point of the profile, and it is a trade: an agent that
+hits a refusal can turn every refusal off with one edit. The policy gate's
+write, shell-path and credential-read refusals in the other profiles name the
+key. Choose it per repository, deliberately; `node scripts/doctor.mjs --state`
+reports it under `boundaries-relaxed`.
+
+It is not `preset: open` with `kernel: allow`: that pair keeps the write guard
+and every policy-gate refusal outside a bypassPermissions session, and honours
+per-key overrides. A flag beside `permissive` is a validation error, because
+nothing would read it.
 
 ### The cost, stated rather than implied
 

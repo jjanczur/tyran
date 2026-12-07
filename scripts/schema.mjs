@@ -48,7 +48,7 @@ export const KNOWLEDGE_KINDS = Object.freeze(['fact', 'convention', 'gotcha', 'c
  * decides whether a call this gate has NO objection to still renders the
  * platform's own permission prompt.
  */
-export const BOUNDARY_PRESETS = Object.freeze(['strict', 'open']);
+export const BOUNDARY_PRESETS = Object.freeze(['strict', 'open', 'permissive']);
 export const BOUNDARY_VALUES = Object.freeze(['refuse', 'allow']);
 export const BOUNDARY_PROMPTS = Object.freeze(['ask', 'skip']);
 /**
@@ -69,6 +69,10 @@ const BOUNDARY_BY_PRESET = Object.freeze({
   strict: Object.freeze({ outside_repo: 'refuse', credentials: 'refuse', path_classes: 'refuse', push: 'refuse', kernel: 'refuse', prompts: 'ask' }),
   // `kernel: 'refuse'` under open too, on purpose: see BOUNDARY_FLAGS.
   open: Object.freeze({ outside_repo: 'allow', credentials: 'allow', path_classes: 'allow', push: 'allow', kernel: 'refuse', prompts: 'skip' }),
+  // Not a looser `open`: a different thing (`isPermissive`). The policy gate
+  // and the write guard stand down entirely, so every flag is loose; only
+  // `prompts` may still be set beside it, because it is not a protection.
+  permissive: Object.freeze({ outside_repo: 'allow', credentials: 'allow', path_classes: 'allow', push: 'allow', kernel: 'allow', prompts: 'skip' }),
 });
 /** The safe answer, used for an absent block and for every value the schema rejects. */
 export const BOUNDARIES_STRICT = BOUNDARY_BY_PRESET.strict;
@@ -108,7 +112,7 @@ export function validateConfig(doc) {
   const errors = [];
   if (!isPlainObject(doc)) return ['config must be a mapping'];
 
-  const known = ['profile', 'autonomy', 'tiers', 'validation', 'shared_zones', 'budget', 'main_writable_paths', 'boundaries', 'limits', 'unattended', 'pricing', 'spend', 'board'];
+  const known = ['profile', 'autonomy', 'tiers', 'validation', 'shared_zones', 'budget', 'main_writable_paths', 'boundaries', 'limits', 'unattended', 'pricing', 'spend', 'board', 'secrets'];
   for (const key of Object.keys(doc)) {
     if (!known.includes(key)) errors.push(`${key}: unknown top-level key`);
   }
@@ -194,6 +198,15 @@ export function validateConfig(doc) {
       const boundaries = doc.boundaries;
       if ('preset' in boundaries && !BOUNDARY_PRESETS.includes(boundaries.preset)) {
         errors.push(`boundaries.preset: must be one of ${BOUNDARY_PRESETS.join(' | ')}`);
+      }
+      // A flag beside `permissive` would read as a protection that is kept,
+      // and nothing reads it: the gates it belongs to are off.
+      if (boundaries.preset === 'permissive') {
+        for (const flag of BOUNDARY_FLAGS) {
+          if (flag in boundaries) {
+            errors.push(`boundaries.${flag}: has no effect under preset: permissive (only prompts may be set beside it; use preset: open to keep some boundaries)`);
+          }
+        }
       }
       for (const flag of BOUNDARY_FLAGS) {
         if (flag in boundaries && !BOUNDARY_VALUES.includes(boundaries[flag])) {
@@ -368,6 +381,22 @@ export function validateConfig(doc) {
     }
   }
 
+  // The secrets gate's size ceiling. See `secretsSettings` for why 20 is the top.
+  if ('secrets' in doc) {
+    if (!isPlainObject(doc.secrets)) errors.push('secrets: must be a mapping');
+    else {
+      if ('max_payload_mib' in doc.secrets) {
+        checkProvenanced(doc.secrets.max_payload_mib, 'secrets.max_payload_mib', errors, {
+          valueCheck: isPayloadMib,
+          valueHint: `must be an integer in [1, ${SECRETS_MAX_PAYLOAD_MIB}] (MiB; the gate's deadline cannot scan more)`,
+        });
+      }
+      for (const key of Object.keys(doc.secrets)) {
+        if (key !== 'max_payload_mib') errors.push(`secrets.${key}: unknown key`);
+      }
+    }
+  }
+
   return errors;
 }
 
@@ -384,6 +413,40 @@ export function validateConfig(doc) {
  * them. Defaulting off would preserve exactly that.
  */
 export const BOARD_DEFAULTS = Object.freeze({ autostart: true, port: 4173, write: true, open: false });
+
+/**
+ * `secrets.max_payload_mib` — how much one commit or push the secrets gate
+ * will scan before it refuses for size. Default 10, accepted 1..20.
+ *
+ * The UPPER bound is what the gate's deadline can really scan, measured end
+ * to end through `handle()` on realistic JSON/TS text (see docs/hooks.md,
+ * "Costs that are deliberate"): at 20 MiB the slowest path, a path scan whose
+ * accounting fails and is redone over stdin, took 5.8-6.6 s of the ~13.8 s
+ * the gate may spend; at 24 MiB the same path once took 14.4 s. A larger
+ * value would not scan more, it would time out, and a timeout refuses.
+ *
+ * Raising it does not weaken the gate: everything is still scanned, and a
+ * payload past the ceiling, or a scan past the deadline, still REFUSES. So it
+ * is an ordinary AUTO-class config value, not a boundary.
+ *
+ * Same doctrine as `limitsOf`: an absent block, or a value the validator
+ * rejects, is the DEFAULT. A ceiling of 64 is not clamped to 20 on the gate's
+ * own initiative; it is a value nobody can read, and the gate keeps 10 and
+ * says where the knob is.
+ */
+export const SECRETS_DEFAULTS = Object.freeze({ max_payload_mib: 10 });
+export const SECRETS_MAX_PAYLOAD_MIB = 20;
+
+const isPayloadMib = (v) => Number.isInteger(v) && v >= 1 && v <= SECRETS_MAX_PAYLOAD_MIB;
+
+/** The secrets gate's settings with defaults applied, and whether the value came from the config. */
+export function secretsSettings(doc) {
+  const node = isPlainObject(doc) && isPlainObject(doc.secrets) ? doc.secrets.max_payload_mib : undefined;
+  const value = isPlainObject(node) && 'value' in node ? node.value : node;
+  const fromConfig = isPayloadMib(value);
+  const mib = fromConfig ? value : SECRETS_DEFAULTS.max_payload_mib;
+  return Object.freeze({ maxPayloadMib: mib, maxPayloadBytes: mib * 1024 * 1024, fromConfig });
+}
 
 export function boardSettings(doc) {
   const board = isPlainObject(doc) && isPlainObject(doc.board) ? doc.board : {};
@@ -415,13 +478,39 @@ export function boardSettings(doc) {
  */
 export function boundariesOf(doc) {
   const raw = isPlainObject(doc) && isPlainObject(doc.boundaries) ? doc.boundaries : {};
+  // The widest profile only from a config that validates: anything else is the default.
+  if (raw.preset === 'permissive' && !isPermissive(doc)) return Object.freeze({ ...BOUNDARIES_STRICT });
   const base = BOUNDARY_BY_PRESET[raw.preset] ?? BOUNDARIES_STRICT;
   const resolved = { ...base };
   for (const flag of BOUNDARY_FLAGS) {
+    // Under `permissive` no flag is read by anything, so none is resolved.
+    if (raw.preset === 'permissive') break;
     if (BOUNDARY_VALUES.includes(raw[flag])) resolved[flag] = raw[flag];
   }
   if (BOUNDARY_PROMPTS.includes(raw.prompts)) resolved.prompts = raw.prompts;
   return Object.freeze(resolved);
+}
+
+/**
+ * True when this config selects the PERMISSIVE profile: `boundaries.preset:
+ * permissive`. The policy gate and the write guard then stand down entirely;
+ * the secrets gate does not read this and keeps scanning every commit and
+ * push. The key lives in `.tyran/config.yaml`, class AUTO, so an agent may
+ * set it as freely as a human: the operator's choice, made for repositories
+ * where agents are meant to change anything (docs/configuration.md).
+ *
+ * Only from a config the validator ACCEPTS. A typo elsewhere in the file, a
+ * missing `profile:` or a flag beside the preset makes it the default
+ * profile, never the widest one: the profile that lifts every refusal must
+ * not be reached through a file nobody can read with certainty.
+ */
+export function isPermissive(doc) {
+  return (
+    isPlainObject(doc) &&
+    isPlainObject(doc.boundaries) &&
+    doc.boundaries.preset === 'permissive' &&
+    validateConfig(doc).length === 0
+  );
 }
 
 /** Which flags are looser than strict — what a doctor finding and the board report. */

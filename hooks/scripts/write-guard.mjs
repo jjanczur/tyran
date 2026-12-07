@@ -81,6 +81,8 @@ import { fileURLToPath } from 'node:url';
 import { FILE_WRITING_TOOLS } from '../../scripts/hooks-check.mjs';
 import { formatCodePoint, formatFinding, scanPath, scanText } from '../../scripts/scan-control-chars.mjs';
 import { PASS, field, main, runGate } from './hook-io.mjs';
+import { loadPermissive, repoRootOf } from './policy-gate.mjs';
+import { shellWords } from './secrets-gate.mjs';
 
 /**
  * This gate's own budget, well under the `timeout` its hooks.json entry
@@ -221,10 +223,13 @@ export const ESCAPE_DECLARED_MISSES = Object.freeze([
  * answer. `\n` and `\t` therefore pass here exactly as a raw LF or TAB does,
  * with no second opinion about what is legal.
  */
-export function decodeShellEscapes(text) {
+export function decodeShellEscapes(text, { regex = ESCAPE_RE } = {}) {
   const out = [];
-  for (const match of String(text).matchAll(ESCAPE_RE)) {
+  for (const match of String(text).matchAll(regex)) {
     const body = match[1];
+    // An escaped backslash (`\\`), matched only by the argument-level
+    // regexes below, is one literal backslash and consumes the next one.
+    if (body === '\\') continue;
     let cp;
     if (body[0] === 'U' || body[0] === 'u' || body[0] === 'x') cp = Number.parseInt(body.slice(1), 16);
     else if (/^[0-7]+$/.test(body)) cp = Number.parseInt(body, 8);
@@ -238,6 +243,422 @@ export function decodeShellEscapes(text) {
     if (problem.length > 0) {
       out.push({ notation: match[0], codePoint: cp, index: match.index, hit: problem[0] });
     }
+  }
+  return out;
+}
+
+// ------------------------------------- where an escape is really expanded
+
+/**
+ * The same notations as an ARGUMENT a program receives, i.e. after the shell
+ * removed its quotes. `\\` comes first so an escaped backslash consumes
+ * itself: `printf 'a\\1b'` prints a backslash and a 1, never U+0001.
+ */
+const ARG_ESCAPE_RE = /\\(\\|U[0-9a-fA-F]{1,8}|u[0-9a-fA-F]{1,4}|x[0-9a-fA-F]{1,2}|[0-7]{1,3}|[eEa])/g;
+
+/** `echo` makes a character from octal only behind a 0 (`\01`); measured, zsh's `print` does not need the 0. */
+const ECHO_ESCAPE_RE = /\\(\\|U[0-9a-fA-F]{1,8}|u[0-9a-fA-F]{1,4}|x[0-9a-fA-F]{1,2}|0[0-7]{0,3}|[eEa])/g;
+
+/**
+ * Programs whose arguments never become output: a search pattern selects
+ * lines, it is not printed. A backslash-digit there is a backreference, and
+ * decoding it as octal refused read-only searches on a real install. Only
+ * `$'...'` is still decoded in their arguments, because THE SHELL expands
+ * that before the program runs.
+ */
+const READERS = new Set(['grep', 'egrep', 'fgrep', 'rg']);
+
+/**
+ * ripgrep options whose value IS printed, with escapes decoded: measured,
+ * `rg --field-match-separator '\x1b'` writes a real ESC between fields. A
+ * line carrying one is not a reader's line.
+ */
+const RG_PRINTED_OPTIONS = /^--(context-separator|field-match-separator|field-context-separator|path-separator)(=|$)/;
+
+/** ripgrep options that run a program: its text is not a pattern. */
+const RG_RUNS_A_PROGRAM = /^--(pre|hostname-bin)(=|$)/;
+
+/**
+ * `git grep -O<cmd>` / `--open-files-in-pager=<cmd>` runs a command. Caught
+ * in every spelling git accepts: inside a short cluster, and any long option
+ * git would complete from `--o`.
+ */
+const GIT_GREP_RUNS_A_PROGRAM = /^(-[^-]*O|--o)/;
+
+/**
+ * The only programs a line may run for its escapes to be read per statement.
+ *
+ * A list of what is known, not of what is dangerous: a line is read narrowly
+ * only when EVERY statement on it starts with one of these words, bare (no
+ * path, no wrapper, no quoting trick that names another program). Anything
+ * else — a shell or interpreter, `eval`, `xargs`, `read`, `alias`, a function
+ * definition, `ln`, an assignment — can make a reader's text reach a program
+ * that decodes it, or make `grep` mean something else, and this guard does
+ * not model either. Such a line is decoded whole, as it was before the
+ * per-statement reading existed. None of these reads its input as escapes;
+ * the four expanders decode only their own arguments, read below.
+ */
+const PLAIN_PROGRAMS = new Set([
+  ...READERS, 'sed', 'printf', 'echo', 'print', 'tr', 'git',
+  'cat', 'head', 'tail', 'wc', 'sort', 'uniq', 'cut', 'nl', 'ls', 'cd', 'pwd', 'true', 'false', 'test', '[',
+]);
+
+/** git subcommands that only read; `grep` is the one whose arguments are exempt. */
+const GIT_READ_SUBCOMMANDS = new Set(['grep', 'diff', 'log', 'show', 'status', 'ls-files', 'blame']);
+
+/** The only assignment allowed in front of a program: a locale, which cannot change which program runs. */
+const LOCALE_ASSIGNMENT = /^(LANG|LC_[A-Z]+)=[A-Za-z0-9_.@-]*$/;
+
+/**
+ * A printf whose format is, beyond doubt, the first word after `printf`: a
+ * single plain literal with no option, redirection, expansion, brace or
+ * concatenation in front of it or glued to it.
+ */
+const PLAIN_PRINTF = /^\s*printf[ \t]+(?:'([^']*)'|"((?:[^"$`\\]|\\[^"$`\\\n])*)"|([A-Za-z0-9%._,:=+@^/][A-Za-z0-9%._,:=+@^/-]*))(?=\s|$)/;
+
+/** printf conversions that print their argument as it is; anything else (`%b`, `%1$s`, `%*d`, `%q`) decodes everything. */
+const PLAIN_CONVERSION = /%(?:%|[-+ #0]*[0-9]*(?:\.[0-9]*)?[diouxXfFeEgGaAcs])/g;
+
+/**
+ * A command line as the statements the shell will run, read with quoting
+ * honoured, or null when that reading cannot be trusted.
+ *
+ * The secrets gate splits quote-blind on purpose (more segments is its safe
+ * direction). Here the safe direction is the opposite: an exemption must
+ * never be granted to text that is really another statement, so the split
+ * honours quotes and gives up — null, which means "decode everything", the
+ * behaviour before this existed — on anything it does not model: an
+ * unbalanced quote, a comment (`# don't` then `# it's` balance each other
+ * across the lines between them), a here-doc (its body is not a statement),
+ * a command substitution (it runs a second command inside an argument), or
+ * an unquoted parenthesis or brace (a subshell, a group, a function body, a
+ * brace expansion that assembles one word from several).
+ */
+export function shellStatements(command) {
+  const text = String(command);
+  if (/(^|[^<])<<-?(?!<)/.test(text)) return null;
+  const statements = [];
+  let current = '';
+  let ansi = [];
+  let span = null;
+  let quote = null;
+  const flush = () => {
+    if (current.trim() !== '') statements.push({ text: current, ansi });
+    current = '';
+    ansi = [];
+  };
+  for (let k = 0; k < text.length; k++) {
+    const ch = text[k];
+    if (quote === "'") {
+      current += ch;
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === "$'") {
+      // The span is kept apart and the statement carries `''` in its place,
+      // so each part is decoded once, by its own rule.
+      if (ch === '\\' && k + 1 < text.length) {
+        span += ch + text[++k];
+      } else if (ch === "'") {
+        ansi.push(span);
+        span = null;
+        quote = null;
+      } else {
+        span += ch;
+      }
+      continue;
+    }
+    if (ch === '`' || (ch === '$' && text[k + 1] === '(')) return null;
+    if (quote === '"') {
+      current += ch;
+      if (ch === '\\' && k + 1 < text.length) current += text[++k];
+      else if (ch === '"') quote = null;
+      continue;
+    }
+    // A subshell, a group, a function body or a brace expansion: each can
+    // change what a later word means, and none is modelled.
+    if ('(){}'.includes(ch)) return null;
+    // A comment: its text is not shell, and an apostrophe in it (`# don't`)
+    // would pair with one in a later comment and hide the lines between.
+    if (ch === '#' && (current === '' || /\s$/.test(current))) return null;
+    if (ch === '\\') {
+      current += ch;
+      if (k + 1 < text.length) current += text[++k];
+    } else if (ch === "'" || ch === '"') {
+      current += ch;
+      quote = ch;
+    } else if (ch === '$' && text[k + 1] === "'") {
+      current += "''";
+      k++;
+      quote = "$'";
+      span = '';
+    } else if ((ch === '&' && (/[<>]$/.test(current) || text[k + 1] === '>')) || (ch === '|' && />$/.test(current))) {
+      // A redirection, not a separator: `2>&1`, `>&2`, `<&3`, `&>f`, `>|f`.
+      current += ch;
+    } else if (';&|\n'.includes(ch)) {
+      flush();
+    } else {
+      current += ch;
+    }
+  }
+  if (quote !== null) return null;
+  flush();
+  return statements;
+}
+
+/** True when a regex part read up to the delimiter leaves a bracket open: GNU and BSD sed would split it differently. */
+function bracketLeftOpen(part) {
+  return /\[[^\]]*$/.test(part);
+}
+
+/**
+ * True when a sed script is one this guard can read with certainty: only
+ * `s///` with flags that print or select (never `e`, never `w`), and the
+ * commands that print, delete, quit or move lines. GNU sed's `e` command and
+ * `s///e` flag RUN text as a shell command, `w` and `r` reach files, `a`,
+ * `i`, `c` and `y` carry text of their own — any of them, or anything this
+ * reader does not recognize, and the script is not plain. Parsed the way GNU
+ * sed parses (a delimiter ends a part even inside brackets); a part that
+ * leaves a bracket open is refused, because BSD sed would end it elsewhere.
+ */
+export function sedScriptIsPlain(script) {
+  const s = String(script);
+  let k = 0;
+  const digits = () => {
+    while (/[0-9]/.test(s[k] ?? '')) k++;
+  };
+  const delimited = (d) => {
+    const start = k;
+    while (k < s.length) {
+      const c = s[k];
+      if (c === d) return s.slice(start, k++);
+      if (c === '\n') return null;
+      k += c === '\\' ? 2 : 1;
+    }
+    return null;
+  };
+  // true: an address was read; null: none there; false: one that is not plain.
+  const oneAddress = () => {
+    if (/[0-9]/.test(s[k] ?? '')) {
+      while (/[0-9~]/.test(s[k] ?? '')) k++;
+      return true;
+    }
+    if (s[k] === '$') {
+      k++;
+      return true;
+    }
+    if (s[k] === '/') {
+      k++;
+      const re = delimited('/');
+      if (re === null || bracketLeftOpen(re)) return false;
+      while (/[IM]/.test(s[k] ?? '')) k++;
+      return true;
+    }
+    return null;
+  };
+  for (;;) {
+    while (k < s.length && /[\s;}]/.test(s[k])) k++;
+    if (k >= s.length) return true;
+    const first = oneAddress();
+    if (first === false) return false;
+    if (first === true && s[k] === ',') {
+      k++;
+      if (s[k] === '+' || s[k] === '~') {
+        k++;
+        if (!/[0-9]/.test(s[k] ?? '')) return false;
+        digits();
+      } else if (oneAddress() !== true) {
+        return false;
+      }
+    }
+    while (s[k] === ' ' || s[k] === '\t') k++;
+    if (s[k] === '!') k++;
+    while (s[k] === ' ' || s[k] === '\t') k++;
+    const command = s[k++];
+    if (command === '{') continue;
+    if (command === 's') {
+      const d = s[k++];
+      if (d === undefined || d === '\\' || d === '\n') return false;
+      const re = delimited(d);
+      if (re === null || bracketLeftOpen(re)) return false;
+      if (delimited(d) === null) return false;
+      while (/[gpiImM0-9]/.test(s[k] ?? '')) k++;
+    } else if (command === 'q' || command === 'Q') {
+      while (s[k] === ' ') k++;
+      digits();
+    } else if (command === undefined || !'pdPDnNhHgGx='.includes(command)) {
+      return false;
+    }
+    while (s[k] === ' ' || s[k] === '\t') k++;
+    if (k < s.length && !';\n}'.includes(s[k])) return false;
+  }
+}
+
+/** The scripts a sed command line runs, or null when one comes from a file or an option is not known. */
+function sedScripts(args) {
+  const scripts = [];
+  const positional = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--') {
+      positional.push(...args.slice(i + 1));
+      break;
+    }
+    // An option after an operand: GNU sed permutes it, BSD sed and a POSIX
+    // environment read it as a file. Two readings, so neither is certain.
+    if (positional.length > 0 && a.startsWith('-') && a !== '-') return null;
+    if (a === '-e' || a === '--expression' || /^-[nErsuz]+e$/.test(a)) {
+      if (i + 1 >= args.length) return null;
+      scripts.push(args[++i]);
+    } else if (/^-[nErsuz]*e./.test(a)) {
+      scripts.push(a.slice(a.indexOf('e') + 1));
+    } else if (a.startsWith('--expression=')) {
+      scripts.push(a.slice('--expression='.length));
+    } else if (a === '-i') {
+      // BSD reads the next word as the backup suffix; `''` is the usual one.
+      if (args[i + 1] === '') i++;
+    } else if (a === '-l') {
+      i++;
+    } else if (/^-[nErsuz]+$/.test(a) || /^-i[A-Za-z0-9._~-]+$/.test(a) || /^--in-place(=|$)/.test(a)) {
+      // a flag that neither runs nor reads anything
+    } else if (['--posix', '--debug', '--quiet', '--silent', '--regexp-extended', '--separate', '--null-data', '--unbuffered', '--sandbox'].includes(a)) {
+      // likewise
+    } else if (a.startsWith('-') && a !== '-') {
+      return null;
+    } else {
+      positional.push(a);
+    }
+  }
+  if (scripts.length === 0) {
+    if (positional.length === 0) return null;
+    scripts.push(positional[0]);
+  }
+  return scripts;
+}
+
+/**
+ * The line's statements, each with the program it runs and its arguments
+ * (quotes removed), or null when the line is not one of the narrow shapes
+ * whose escapes can be read per statement with certainty.
+ *
+ * Null means the reading this guard had before the per-statement one: the
+ * whole line decoded. A false refusal costs a rephrasing; a false pass puts
+ * a control character in a file. So the narrow reading is granted only when
+ * every one of these holds:
+ *  - the line splits with confidence (`shellStatements`): no command or
+ *    process substitution, here-doc, comment, subshell, group, function body
+ *    or brace expansion;
+ *  - no `$_`, which hands a statement's last argument to the next one;
+ *  - every statement starts with a word from `PLAIN_PROGRAMS`, bare, behind
+ *    nothing but a locale assignment — which leaves out shells,
+ *    interpreters, `eval`, `xargs`, `read`, `alias`, a `./`-prefixed or
+ *    path-qualified program, and every other way to make text run or make
+ *    `grep` mean something else;
+ *  - git only with a read-only subcommand, and `git grep` without `-O`;
+ *    ripgrep without `--pre`; sort without `--compress-program`;
+ *  - sed only with scripts `sedScriptIsPlain` accepts, given on the line.
+ */
+function plainStatements(command, statements) {
+  const text = String(command);
+  if (/\$\{?_/.test(text)) return null;
+  if (statements === null) return null;
+  const out = [];
+  for (const statement of statements) {
+    // The span is blanked to `''` in the statement text, so every check
+    // below would read a different word than the shell runs:
+    // `$'./'grep` is `./grep`, `git grep $'-O'...` hides the pager option.
+    if (statement.ansi.length > 0) return null;
+    const words = shellWords(statement.text).words;
+    let i = 0;
+    while (i < words.length && LOCALE_ASSIGNMENT.test(words[i])) i++;
+    const program = words[i];
+    const args = words.slice(i + 1);
+    if (!PLAIN_PROGRAMS.has(program)) return null;
+    if (program === 'git' && !GIT_READ_SUBCOMMANDS.has(args[0])) return null;
+    if (program === 'git' && args[0] === 'grep' && args.some((a) => GIT_GREP_RUNS_A_PROGRAM.test(a))) return null;
+    if (program === 'rg' && args.some((a) => RG_RUNS_A_PROGRAM.test(a))) return null;
+    if (program === 'sort' && args.some((a) => a.startsWith('--co'))) return null;
+    if (program === 'sed' && !(sedScripts(args)?.every(sedScriptIsPlain) ?? false)) return null;
+    out.push({ ...statement, program, args });
+  }
+  return out;
+}
+
+/** Every `$'...'` in a text, wherever it is; group 1 is the body. */
+const ANSI_SPAN = /\$'((?:[^'\\]|\\[\s\S])*)'/g;
+
+/** The value the shell gives a `$'...'` body: the notations it expands, replaced by their characters. */
+function ansiValue(body) {
+  return body.replace(
+    /\\(\\|'|"|\?|U[0-9a-fA-F]{1,8}|u[0-9a-fA-F]{1,4}|x[0-9a-fA-F]{1,2}|[0-7]{1,3}|[eEa])/g,
+    (match, b) => {
+      if (b.length === 1 && '\\\'"?'.includes(b)) return b;
+      let cp;
+      if (b[0] === 'U' || b[0] === 'u' || b[0] === 'x') cp = Number.parseInt(b.slice(1), 16);
+      else if (/^[0-7]+$/.test(b)) cp = Number.parseInt(b, 8);
+      else cp = NAMED_ESCAPES[b];
+      if (!Number.isInteger(cp) || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return match;
+      return String.fromCodePoint(cp);
+    },
+  );
+}
+
+/** The format of a printf statement when it is beyond doubt plain and prints its arguments as they are, else null. */
+function plainPrintfFormat(text) {
+  const m = PLAIN_PRINTF.exec(text);
+  if (m === null) return null;
+  const format = m[1] ?? m[2] ?? m[3];
+  return format.replace(PLAIN_CONVERSION, '').includes('%') ? null : format;
+}
+
+/**
+ * Escape notations in a shell command that the shell, or a builtin it runs,
+ * would expand into a forbidden character.
+ *
+ * When the line is one of the narrow shapes `plainStatements` accepts (which
+ * holds no `$'...'`), it is decided per statement:
+ *  - printf: only its format, when the format is plainly the first word and
+ *    prints its arguments as they are; otherwise the whole statement.
+ *  - echo / print / tr: their arguments as they receive them, with the octal
+ *    rule each one really has.
+ *  - a reader (grep and friends, ripgrep without an option that prints its
+ *    value, `git grep`): nothing more. A backslash-digit given to a plain sed
+ *    script is a backreference in every sed, so sed loses exactly that and
+ *    keeps the rest (GNU sed expands `\x1b` in a replacement).
+ *  - any other program on the list: the whole statement, as before.
+ * Any other line is decoded whole, exactly as before, and the value of each
+ * `$'...'` in it once more: what it hands on can be a notation again
+ * (`$'\\x1b'` becomes `\x1b`, which printf, python or perl then expand).
+ */
+export function commandEscapes(command) {
+  const split = shellStatements(command);
+  const statements = plainStatements(command, split);
+  if (statements === null) {
+    // The whole line, as before, and every `$'...'` value read once more,
+    // which the whole-line reading alone does not do: `$'\134033'` hands
+    // printf the notation `\033`. The spans are found in the raw text, not
+    // in the split, which is null on exactly the lines it cannot read (a
+    // subshell, a comment, a here-doc); one inside other quotes is read too,
+    // which can only add a refusal.
+    const values = [...String(command).matchAll(ANSI_SPAN)].flatMap((m) => decodeShellEscapes(ansiValue(m[1])));
+    return [...decodeShellEscapes(command), ...values];
+  }
+  const out = [];
+  for (const { text, program, args } of statements) {
+    if (program === 'git' && args[0] === 'grep') continue;
+    if (READERS.has(program) && !(program === 'rg' && args.some((a) => RG_PRINTED_OPTIONS.test(a)))) continue;
+    if (program === 'printf') {
+      const format = plainPrintfFormat(text);
+      out.push(...(format === null ? decodeShellEscapes(text) : decodeShellEscapes(format, { regex: ARG_ESCAPE_RE })));
+      continue;
+    }
+    if (program === 'echo' || program === 'print' || program === 'tr') {
+      const regex = program === 'echo' ? ECHO_ESCAPE_RE : ARG_ESCAPE_RE;
+      for (const arg of args) out.push(...decodeShellEscapes(arg, { regex }));
+      continue;
+    }
+    const found = decodeShellEscapes(text);
+    out.push(...(program === 'sed' ? found.filter((f) => !/^\\[0-7]/.test(f.notation)) : found));
   }
   return out;
 }
@@ -330,7 +751,7 @@ export function scanToolInput(toolInput, options = {}) {
     // proposed this route by itself, in the same turn a Write was refused,
     // and it worked.
     if (!isShellCommandKey(path, toolName)) continue;
-    for (const esc of decodeShellEscapes(value)) {
+    for (const esc of commandEscapes(value)) {
       findings.push({ field: path, where: 'shell-escape', hit: esc.hit, notation: esc.notation });
     }
   }
@@ -449,6 +870,19 @@ export function judge(input, options = {}) {
   return { decision: 'deny', reason: refusalFor(String(toolName), findings) };
 }
 
+/**
+ * The hook's answer: PASS in the permissive profile, `judge` otherwise.
+ *
+ * `judge` stays pure. The profile is read the way the policy gate reads it
+ * (`loadPermissive`: the session's repository, then its main worktree), so
+ * the two gates can never disagree about which profile is on. An unreadable
+ * config is not permissive, and the guard runs.
+ */
+export async function decide(input, env = process.env) {
+  if (await loadPermissive(repoRootOf(input, env))) return PASS;
+  return judge(input);
+}
+
 /** See journal.mjs — both sides canonicalized, or a symlinked path no-ops. */
 function canonicalPath(path) {
   const abs = resolve(path);
@@ -469,7 +903,7 @@ if (isMainModule(import.meta.url)) {
     runGate({
       event: 'PreToolUse',
       deadlineMs: DEADLINE_MS,
-      handler: ({ input }) => judge(input),
+      handler: ({ input }) => decide(input),
     }),
   );
 }

@@ -1,5 +1,108 @@
 # Changelog
 
+## 0.1.55 — 2026-12-07
+
+### Gates that refused harmless work, a configurable size ceiling, and the permissive profile
+
+**write-guard: escapes are decoded where they really expand.** A read-only
+`grep -E '...(x)\1...' | cut | head` was refused as if the shell would turn
+`\1` into U+0001 in a file. Measured under `/bin/sh`, bash and zsh: `\1`
+becomes U+0001 only inside `$'...'`, in a `printf` format or `%b` argument, in
+zsh's `print` and in a `tr` operand. The command is now read per statement,
+with quoting honoured: readers (`grep` family, `rg` without a separator
+option, `git grep`) are not decoded, `sed` loses only backslash-digit (a
+backreference), `printf`/`echo`/`print`/`tr` are decoded on the arguments they
+receive. Only one narrow shape of line is read that way: every statement
+starts with a bare program from a fixed list (readers, read-only `git`, a sed
+whose script only substitutes and prints, the four expanders, a few plain
+filters), with no `$_`, `$'...'`, substitution, here-doc, comment, subshell,
+group, function or brace expansion; `printf` decodes only its format when the
+format is plainly the first word and prints its arguments as they are. Any
+other line is decoded whole, as before, and each `$'...'` value in it once
+more, wherever it stands (`$'\\x1b'` hands printf `\x1b`) — after review found 25 lines (a function or alias named `grep`, a
+`./grep` symlink, `git grep -O`, sed's `e`, `$_`, `read`, a pipe into `sh` or
+`xargs`, a printf format behind a redirection or a brace) that the first
+version passed and that wrote U+001B into a file.
+
+**secrets-gate: a file is counted once per commit.** `git add a b && git
+commit` counted each modified file twice (working-tree diff plus the added
+path), so two 3 MB catalogues were refused as 12 MB while the same commit in
+two commands passed. One chunk per path and content now; the staged and the
+on-disk version of one path are both scanned when they differ.
+
+**secrets-gate: the same bytes under two paths are scanned under both.**
+Older than this release: one object was kept under the first of its paths in
+sort order, so with a tracked `.gitleaks.toml` allowlisting `__tests__/`, a
+key copied to `__tests__/k.pem` and `src/k.pem` was scanned only as the
+allowlisted fixture and the copy in `src/` was committed unscanned. Every path
+is now scanned, on a commit and on a push (where the pushed commits' own paths
+are listed, because `rev-list --objects` names each object once), and the
+object counts against the ceiling once per path, with or without a config.
+
+**secrets-gate: `secrets.max_payload_mib`.** The 10 MiB ceiling is the
+default; `.tyran/config.yaml` may set 1..20. The top is measured end to end
+(docs/hooks.md): at 20 MiB the slowest path used under half of the deadline
+on catalogue-like text (review measured 7.8-8.1 s on TypeScript-shaped text,
+and keyword-dense text overran at 9.5 MiB already), at 24 MiB it once overran. Past the ceiling or the deadline the gate still
+refuses, and the refusal names the knob.
+
+**secrets-gate and policy-gate: a `cd` that may not have run, `CDPATH`, and
+`chdir`.** Holes main has, in the literal form: `false && cd clean && git
+commit -m x; git commit -m y` and `true || cd clean && git commit -m x`
+scanned `clean` while the commit ran where the shell still was, and
+`CDPATH=evil; cd clean && git commit` scanned `clean` while bash committed in
+`evil/clean`. A `cd` behind `&&`, in a subshell, a group, a pipe or the
+background, or into a directory that does not exist, now moves the walk only
+for the rest of its own `&&` chain, and a git command after the chain ends is
+refused; behind `||` the directory is unknown at once; a relative `cd` on a
+line that sets `CDPATH` is refused; after `chdir` (zsh only; "command not
+found" in bash and sh) the directory is unknown. Lines main passed are now
+refused in these classes; `git -C <path>` does not help, because no git
+command after an unknown directory is modelled, so run the git command as a
+separate call:
+- a `cd` that may not have run: after `&&` with a left side that can fail
+  (`git status && cd sub && ls; git add f.txt && git commit -m x`), or after
+  `||` (`true || cd sub && git commit -m x`);
+- `CDPATH` set on the line (`CDPATH=nowhere; cd sub && git commit -m x`);
+- any `chdir` (`chdir sub; git commit -m x`);
+- a `cd` in a subshell, then a git command after it:
+  `(cd sub && npm test); git commit -m x` is refused although the commit lands
+  where the line started. This is a known false refusal, kept because undoing
+  the `cd` at the `)` needs a parser that knows which parentheses are inside
+  quotes. Forms that pass and commit where the line started: the two commands
+  as separate calls; `npm --prefix sub test; git commit -m x`; or
+  `cd sub && npm test; cd <absolute path of the start>; git commit -m x`.
+
+`cd "$W"` is still refused, as on main: write the literal path. A `cd` that
+is not the first word of its statement is not followed, as on main: behind `!`
+or a keyword (`if cd sub; then git commit -m x; fi`) or zsh's `noglob` the gate
+scans the directory the line was in. docs/hooks.md now says what the walk
+follows, and lists these with its other known gaps as examples, not a
+complete list. A new test pins the walk's verdict on 222 lines from three start
+directories, so a refusal on any of these lines cannot be removed without
+the test naming the line.
+
+**The permissive profile: `boundaries.preset: permissive`.** For a repository
+where agents are meant to change anything. The policy gate and the write
+guard stand down entirely, for every tool, actor and permission mode: the
+hooks, the policy, `.claude/settings*.json`, `.tyran/STOP`, your own path
+rules, outside-repo writes (other repositories' gates included), credential
+reads and the push class are all lifted, and raw control characters are no
+longer refused. **It also auto-approves every tool call**: the preset implies
+`prompts: skip`, so Claude Code's own permission prompt is gone in every mode
+unless `prompts: ask` is set beside it. The secrets gate does not read it:
+every commit and push is still scanned — per call, since an agent may now
+also edit `.claude/settings*.json` and switch hooks off, the secrets gate
+included (docs/configuration.md lists everything the profile lifts). The key
+is in the ordinary config, so an agent may set it; it counts only in a
+config the validator accepts, and any other config is the default profile.
+The policy gate's path and credential refusals in the other profiles name
+it. Nothing changes for a repository that does not set it.
+
+**write-guard: the quote-aware split stops at a shell comment.** An
+apostrophe in a `#` comment no longer pairs with one in a later comment and
+hides the lines between them.
+
 ## 0.1.54 — 2026-11-22
 
 ### A file the commit's own command line writes is refused, and a directory `git add` names is scanned

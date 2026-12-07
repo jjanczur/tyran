@@ -142,11 +142,12 @@ export const GROUPS = Object.freeze([
         widening: {
           scale: 'preset',
           consequence:
-            'OPEN lets agents read your credentials, work outside this repository, write paths your own policy gates, push anywhere, and act without a permission prompt. Secret scanning and the gate\'s own files are unaffected.',
+            'OPEN lets agents read your credentials, work outside this repository, write paths your own policy gates, push anywhere, and act without a permission prompt. Secret scanning and the gate\'s own files are unaffected. PERMISSIVE also lets them edit the gates, the hook registry and the STOP brake, and turns the control-character guard off; only secret scanning stays.',
         },
         ...choice(BOUNDARY_PRESETS, {
           strict: 'Every boundary on. This is what Tyran has always done.',
           open: 'Every boundary below except the gates themselves turned down at once.',
+          permissive: 'The policy gate and the write guard off entirely: agents may change anything, the gates and the STOP brake included. Only secret scanning at commit and push stays.',
         }),
       },
       {

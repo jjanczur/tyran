@@ -263,6 +263,14 @@ make: secret scanning at commit and push, the enforcement hooks,
 Only a separate `kernel: allow` key, honoured only in a bypassPermissions
 session, reaches the last three. Do not mention that key unless asked.
 
+If the operator says they want agents to be able to change anything, name the
+**permissive profile**, `preset: permissive`, and say plainly what it turns
+off: the whole policy gate (the hooks, the policy, `.claude/settings*.json`,
+the STOP brake, their own path rules, outside-repo and credential reads, the
+push class) and the control-character write guard. Say what stays: secret
+scanning at every commit and push. Say that any agent can switch it on, since
+the key is in the ordinary config. Set it only if they ask you to.
+
 **Do not recommend a value, and do not ask which they want.** Strict is
 already written and already correct; this is a pointer for the operator who
 comes back later having hit a refusal they did not want, not a decision to

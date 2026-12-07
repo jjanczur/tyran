@@ -48,7 +48,7 @@ export const KNOWLEDGE_KINDS = Object.freeze(['fact', 'convention', 'gotcha', 'c
  * decides whether a call this gate has NO objection to still renders the
  * platform's own permission prompt.
  */
-export const BOUNDARY_PRESETS = Object.freeze(['strict', 'open']);
+export const BOUNDARY_PRESETS = Object.freeze(['strict', 'open', 'permissive']);
 export const BOUNDARY_VALUES = Object.freeze(['refuse', 'allow']);
 export const BOUNDARY_PROMPTS = Object.freeze(['ask', 'skip']);
 /**
@@ -69,6 +69,10 @@ const BOUNDARY_BY_PRESET = Object.freeze({
   strict: Object.freeze({ outside_repo: 'refuse', credentials: 'refuse', path_classes: 'refuse', push: 'refuse', kernel: 'refuse', prompts: 'ask' }),
   // `kernel: 'refuse'` under open too, on purpose: see BOUNDARY_FLAGS.
   open: Object.freeze({ outside_repo: 'allow', credentials: 'allow', path_classes: 'allow', push: 'allow', kernel: 'refuse', prompts: 'skip' }),
+  // Not a looser `open`: a different thing (`isPermissive`). The policy gate
+  // and the write guard stand down entirely, so every flag is loose; only
+  // `prompts` may still be set beside it, because it is not a protection.
+  permissive: Object.freeze({ outside_repo: 'allow', credentials: 'allow', path_classes: 'allow', push: 'allow', kernel: 'allow', prompts: 'skip' }),
 });
 /** The safe answer, used for an absent block and for every value the schema rejects. */
 export const BOUNDARIES_STRICT = BOUNDARY_BY_PRESET.strict;
@@ -194,6 +198,15 @@ export function validateConfig(doc) {
       const boundaries = doc.boundaries;
       if ('preset' in boundaries && !BOUNDARY_PRESETS.includes(boundaries.preset)) {
         errors.push(`boundaries.preset: must be one of ${BOUNDARY_PRESETS.join(' | ')}`);
+      }
+      // A flag beside `permissive` would read as a protection that is kept,
+      // and nothing reads it: the gates it belongs to are off.
+      if (boundaries.preset === 'permissive') {
+        for (const flag of BOUNDARY_FLAGS) {
+          if (flag in boundaries) {
+            errors.push(`boundaries.${flag}: has no effect under preset: permissive (only prompts may be set beside it; use preset: open to keep some boundaries)`);
+          }
+        }
       }
       for (const flag of BOUNDARY_FLAGS) {
         if (flag in boundaries && !BOUNDARY_VALUES.includes(boundaries[flag])) {
@@ -468,10 +481,24 @@ export function boundariesOf(doc) {
   const base = BOUNDARY_BY_PRESET[raw.preset] ?? BOUNDARIES_STRICT;
   const resolved = { ...base };
   for (const flag of BOUNDARY_FLAGS) {
+    // Under `permissive` no flag is read by anything, so none is resolved.
+    if (raw.preset === 'permissive') break;
     if (BOUNDARY_VALUES.includes(raw[flag])) resolved[flag] = raw[flag];
   }
   if (BOUNDARY_PROMPTS.includes(raw.prompts)) resolved.prompts = raw.prompts;
   return Object.freeze(resolved);
+}
+
+/**
+ * True when this config selects the PERMISSIVE profile: `boundaries.preset:
+ * permissive`. The policy gate and the write guard then stand down entirely;
+ * the secrets gate does not read this and keeps scanning every commit and
+ * push. The key lives in `.tyran/config.yaml`, class AUTO, so an agent may
+ * set it as freely as a human: the operator's choice, made for repositories
+ * where agents are meant to change anything (docs/configuration.md).
+ */
+export function isPermissive(doc) {
+  return isPlainObject(doc) && isPlainObject(doc.boundaries) && doc.boundaries.preset === 'permissive';
 }
 
 /** Which flags are looser than strict — what a doctor finding and the board report. */

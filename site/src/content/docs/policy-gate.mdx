@@ -296,6 +296,11 @@ did before `boundaries:` existed and what it still does for every repo that
 does not mention the block. [`configuration.md`](../configuration/#boundaries--giving-agents-more-room)
 is the reference; this is what changes *here*.
 
+`preset: permissive` is not in the table because it is not a flag: under it
+`decide` returns PASS before anything else is read, for every tool, actor and
+mode. Its write, shell-path and credential-read refusals in the other profiles
+name the key (`PERMISSIVE_HINT`).
+
 | flag | what stops being refused |
 |---|---|
 | `outside_repo: allow` | the "outside the repository" row of the matrix, for **every** actor — the row becomes pass rather than deny |

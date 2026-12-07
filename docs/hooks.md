@@ -567,6 +567,10 @@ Refuses a tool call whose input carries a raw control, bidi or invisible
 character. The second layer of ADR-19: the CI scanner catches these AFTER the
 write, on another machine; this catches them at the moment of the write.
 
+Off in a repository that selects the permissive profile
+(`boundaries.preset: permissive`, see configuration.md): the guard reads the
+profile the way the policy gate does and passes every call.
+
 Registered for `Write|Edit|NotebookEdit|Bash`. The first three are the
 platform's OWN enumeration of the tools whose input adds file content,
 imported as `FILE_WRITING_TOOLS` rather than maintained here. **A gate on one

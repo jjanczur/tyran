@@ -70,6 +70,7 @@ import {
   validateFile,
   knowledgeWarnings,
   MANDATORY_KERNEL_PATHS,
+  isPermissive,
 } from './schema.mjs';
 import { auditEntries, loadEntries as loadKnowledgeEntries } from './knowledge.mjs';
 import { readPlatformUsage } from './usage-source.mjs';
@@ -2050,7 +2051,11 @@ export function runStateChecks({
           show(configPath),
           `boundaries: ${relaxed.join(', ')} ${relaxed.length === 1 ? 'is' : 'are'} turned down, so the policy gate ` +
             'no longer refuses what they cover. ' +
-            (relaxed.includes('kernel')
+            (isPermissive(configDoc)
+              ? 'preset: permissive switches the policy gate AND the write guard off for every session, any ' +
+                'agent may set it, and agents may edit the hooks, the policy and .tyran/STOP. Only secret ' +
+                'scanning at commit and push stays'
+              : relaxed.includes('kernel')
               ? 'kernel: allow means a session started with --permission-mode bypassPermissions may edit the ' +
                 'enforcement hooks, .tyran/policies, .claude/settings*.json and .tyran/STOP. Secret scanning at ' +
                 'commit and push is unaffected'

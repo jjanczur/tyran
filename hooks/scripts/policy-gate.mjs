@@ -86,6 +86,7 @@ import {
   MANDATORY_KERNEL_PATHS,
   boundariesOf,
   classifyPath,
+  isPermissive,
   globMatches,
   normalizePath,
   validatePolicy,
@@ -572,6 +573,19 @@ export async function loadDeployClass(root) {
  * rule decides whether a refusal happens at all.
  */
 export async function loadBoundaries(root) {
+  return boundariesOf(await loadBoundaryDoc(root));
+}
+
+/** True when this repository selects the permissive profile (`isPermissive`). */
+export async function loadPermissive(root) {
+  return isPermissive(await loadBoundaryDoc(root));
+}
+
+/**
+ * The parsed config `loadBoundaries` and `loadPermissive` read, or null for
+ * anything unreadable — which both turn into the STRICT answer.
+ */
+async function loadBoundaryDoc(root) {
   // NOT memoized, deliberately. A process-lifetime cache keyed on the root
   // would be correct in production — one process per tool call — and it was
   // tried; what it actually bought was sub-millisecond, and what it cost was
@@ -587,15 +601,15 @@ export async function loadBoundaries(root) {
       // An unreadable or oversized config is a refusal for the callers that
       // need a VALUE out of it. Here it is simply "no relaxations", which is
       // the strictest answer available and never the reason a call proceeds.
-      return boundariesOf(null);
+      return null;
     }
     if (text !== null) break;
   }
-  if (text === null) return boundariesOf(null);
+  if (text === null) return null;
   try {
-    return boundariesOf(parse(text));
+    return parse(text);
   } catch {
-    return boundariesOf(null);
+    return null;
   }
 }
 
@@ -1112,6 +1126,11 @@ export async function decide({ input, runner = runChild, startedAt = Date.now(),
   // modes must keep the hard deny — see verdictForClass's matrix.
   const askable = actor === 'main' && field(input, 'permission_mode') === 'acceptEdits';
 
+  // The permissive profile: this gate stands down entirely, for every tool,
+  // actor and mode. Read from the session's config like every boundary. The
+  // secrets gate, a separate hook, does not read it and keeps scanning.
+  if (await loadPermissive(root)) return PASS;
+
   const boundaries = await loadBoundaries(root);
   // `boundaries.kernel: allow` is the operator taking the floor out, and it
   // counts only in a session a human started with --permission-mode
@@ -1186,7 +1205,8 @@ export async function decide({ input, runner = runChild, startedAt = Date.now(),
           'A transcript is storage.\n' +
           `${READ_REMEDY}\n` +
           'Declared limit: this rule is a denylist of path shapes and is therefore incomplete. ' +
-          'It is not a claim that no secret can reach the context by another name.',
+          'It is not a claim that no secret can reach the context by another name.\n' +
+          PERMISSIVE_HINT,
       };
     }
     return PASS;
@@ -1297,11 +1317,22 @@ export async function decide({ input, runner = runChild, startedAt = Date.now(),
         `class: ${safePolicyText(cls)} · actor: ${actor} · permission_mode: ` +
         `${safePolicyText(String(field(input, 'permission_mode') ?? '(absent)'))}\n` +
         `rule: ${quoteRule(policy, normalized, cls)}\n` +
-        `${escapeRoute(cls, unsupervised)}`,
+        `${escapeRoute(cls, unsupervised)}\n` +
+        PERMISSIVE_HINT,
     };
   }
   return PASS;
 }
+
+/**
+ * The key that lifts every refusal of this gate, named in each refusal it
+ * would lift (the owner's choice: agents may set it themselves).
+ */
+export const PERMISSIVE_HINT =
+  'To let agents change anything in this repository, set `preset: permissive` under `boundaries:` ' +
+  'in .tyran/config.yaml (an ordinary edit, allowed to agents; docs/configuration.md, "The ' +
+  'permissive profile"). It turns this gate and the write guard off; secret scanning at commit ' +
+  'and push stays.';
 
 function describeTarget(raw, normalized) {
   if (normalized === null) {
@@ -1942,6 +1973,8 @@ function refuseShellPaths(findings, command = '', allowCredentials = false) {
     '',
     'Declared floor: this reads the COMMAND, never the effect of running it. ' +
       `${SHELL_DECLARED_MISSES.length} known ways past it are listed in docs/policy-gate.md.`,
+    '',
+    PERMISSIVE_HINT,
   );
   return { decision: 'deny', reason: lines.join('\n') };
 }

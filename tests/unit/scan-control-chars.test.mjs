@@ -1071,6 +1071,7 @@ test('THIS repository scans clean end to end', () => {
     "tests/unit/mistakes.test.mjs",
     "tests/unit/one-answer.test.mjs",
     "tests/unit/overnight.test.mjs",
+    "tests/unit/permissive-profile.test.mjs",
     "tests/unit/pricing.test.mjs",
     "tests/unit/project.test.mjs",
     "tests/unit/projection-fuzz.test.mjs",

@@ -81,6 +81,7 @@ import { fileURLToPath } from 'node:url';
 import { FILE_WRITING_TOOLS } from '../../scripts/hooks-check.mjs';
 import { formatCodePoint, formatFinding, scanPath, scanText } from '../../scripts/scan-control-chars.mjs';
 import { PASS, field, main, runGate } from './hook-io.mjs';
+import { loadPermissive, repoRootOf } from './policy-gate.mjs';
 import { shellWords } from './secrets-gate.mjs';
 
 /**
@@ -632,6 +633,19 @@ export function judge(input, options = {}) {
   return { decision: 'deny', reason: refusalFor(String(toolName), findings) };
 }
 
+/**
+ * The hook's answer: PASS in the permissive profile, `judge` otherwise.
+ *
+ * `judge` stays pure. The profile is read the way the policy gate reads it
+ * (`loadPermissive`: the session's repository, then its main worktree), so
+ * the two gates can never disagree about which profile is on. An unreadable
+ * config is not permissive, and the guard runs.
+ */
+export async function decide(input, env = process.env) {
+  if (await loadPermissive(repoRootOf(input, env))) return PASS;
+  return judge(input);
+}
+
 /** See journal.mjs — both sides canonicalized, or a symlinked path no-ops. */
 function canonicalPath(path) {
   const abs = resolve(path);
@@ -652,7 +666,7 @@ if (isMainModule(import.meta.url)) {
     runGate({
       event: 'PreToolUse',
       deadlineMs: DEADLINE_MS,
-      handler: ({ input }) => judge(input),
+      handler: ({ input }) => decide(input),
     }),
   );
 }

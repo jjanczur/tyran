@@ -69,6 +69,10 @@ shared_zones: []
 # This file is class AUTO, so an agent can widen these itself — the same trade
 # `autonomy:` above already makes. That includes `kernel`: in a bypass session
 # an agent can set it and then edit the gates. See docs/configuration.md.
+#
+# `preset: permissive` is the permissive profile: the policy gate and the
+# write guard switch OFF (agents may change anything, any mode); only secret
+# scanning at commit and push stays. Any agent may set it.
 boundaries:
   preset: strict
   outside_repo: refuse

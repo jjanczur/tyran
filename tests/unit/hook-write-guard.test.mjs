@@ -30,6 +30,7 @@ import {
   judge,
   refusalFor,
   scanToolInput,
+  shellStatements,
 } from '../../hooks/scripts/write-guard.mjs';
 import { PASS } from '../../hooks/scripts/hook-io.mjs';
 
@@ -380,6 +381,79 @@ test('the denylist declares what it does NOT catch — a floor, not a ceiling', 
   // And the misses are REAL: this is the biggest one, still passing on purpose.
   assert.equal(judge({ tool_name: 'Bash', tool_input: { command: 'X=$(cat seed); printf "$X" > f' } }), PASS);
   assert.equal(judge({ tool_name: 'Bash', tool_input: { command: './generate.sh > f' } }), PASS);
+});
+
+/**
+ * Measured on a real install (0.1.53): a read-only search was refused because
+ * its regex held a backreference. Nothing in it wrote a file and nothing in it
+ * expanded an escape — inside single quotes the shell passes `\1` through
+ * untouched, and grep reads it as "the first group again". Measured under
+ * /bin/sh, bash and zsh (`od -c`): `\1` becomes U+0001 only in a printf format
+ * or `%b` argument, in a `tr` operand and inside `$'...'`; never in `echo`
+ * without a leading 0, never in double quotes, never in a here-doc.
+ */
+test('GREEN: a backreference handed to a reader is not an escape the shell expands', () => {
+  const fine = [
+    // The reported shape: alternation inside single quotes (the `|` is not a
+    // pipe), doubled backslashes, --include globs, piped to cut and head.
+    String.raw`grep -rn -i -E 'foo\\1|(bar)\1|baz\\x1b' --include=*.md --include=*.html . | cut -d: -f1 | head -20`,
+    String.raw`rg -n '(a)\1' src`,
+    String.raw`git grep -nE '(ab)\1' -- '*.ts'`,
+    String.raw`LC_ALL=C grep -E '(x)\1' f 2>/dev/null | sort > hits.txt`,
+    String.raw`sed -n 's/\(a\)\1/X/p' file`,
+    String.raw`sed -i '' 's/\(a\)\1/\1/' file`,
+    // printf only expands its FORMAT (and %b arguments); %s passes the
+    // notation through as text — which is what the refusal tells people to do.
+    String.raw`printf '%s\n' 'a\x1bb\1' > notation.txt`,
+    // An escaped backslash consumes itself: printf prints a backslash, then 1.
+    String.raw`printf 'a\\1b' > f.txt`,
+    // echo turns octal into a character only behind a 0 (`\01`), measured.
+    String.raw`echo 'see \1 in the regex' > notes.txt`,
+  ];
+  for (const command of fine) {
+    assert.equal(judge({ tool_name: 'Bash', tool_input: { command } }), PASS, command);
+  }
+});
+
+test('RED: the contexts where the shell or a builtin really expands are still refused', () => {
+  const cases = [
+    [String.raw`printf 'a\1b' > f`, 'printf format, one octal digit'],
+    [String.raw`printf "a\\1b" > f`, 'double quotes hand printf a single backslash'],
+    [String.raw`printf '%b' 'a\01b' > f`, 'printf %b argument'],
+    [String.raw`echo 'a\01b' > f`, 'echo with a leading 0'],
+    [String.raw`tr 'a' '\1' < in > out`, 'tr operand'],
+    [String.raw`grep -E $'a\x1bb' f`, 'ANSI-C quoting expands before grep sees it'],
+    [String.raw`sed $'s/a/\1/' f > out`, 'ANSI-C quoting inside a sed argument'],
+    [String.raw`sed 's/a/\x1b/' f > out`, 'GNU sed expands \\x in a replacement'],
+    [String.raw`grep x $(printf 'a\x1bb' > f)`, 'a command substitution inside a reader'],
+    [String.raw`grep "$(printf 'a\x1bb' > f)" x`, 'a quoted command substitution inside a reader'],
+    [String.raw`grep "` + '`' + String.raw`printf 'a\x1bb' > f` + '`' + String.raw`" x`, 'a backquoted substitution'],
+    [String.raw`grep -E 'a' f; printf 'a\x1bb' > g`, 'a writer after a reader on the same line'],
+    [String.raw`perl -e 'print "\x1b"' > f`, 'an interpreter this guard does not model'],
+  ];
+  for (const [command, label] of cases) {
+    const verdict = judge({ tool_name: 'Bash', tool_input: { command } });
+    assert.equal(verdict.decision, 'deny', label);
+    assert.match(verdict.reason, /expanded by the shell/, label);
+  }
+});
+
+test('an unbalanced quote or a here-doc falls back to decoding the whole line', () => {
+  // The refinement needs to know where statements end. When it cannot — an
+  // apostrophe in a comment, a here-doc body — it does not guess.
+  assert.equal(
+    judge({ tool_name: 'Bash', tool_input: { command: String.raw`grep -E '(a)\1' f # it's` } }).decision,
+    'deny',
+  );
+  assert.equal(
+    judge({ tool_name: 'Bash', tool_input: { command: 'grep x <<EOF\n' + String.raw`(a)\1` + '\nEOF' } }).decision,
+    'deny',
+  );
+  // The split itself declines, rather than happening to deny for another reason.
+  assert.equal(shellStatements('grep x <<EOF\nit is\nEOF'), null);
+  assert.equal(shellStatements("grep x <<-'EOF'\nit is\nEOF"), null);
+  assert.equal(shellStatements('grep x f <(sort y)'), null);
+  assert.notEqual(shellStatements('grep x <<< "here-string"'), null);
 });
 
 test('the refusal does not advertise another tool, and says the rule is not tool-specific', () => {

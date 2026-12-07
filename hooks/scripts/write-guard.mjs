@@ -81,6 +81,7 @@ import { fileURLToPath } from 'node:url';
 import { FILE_WRITING_TOOLS } from '../../scripts/hooks-check.mjs';
 import { formatCodePoint, formatFinding, scanPath, scanText } from '../../scripts/scan-control-chars.mjs';
 import { PASS, field, main, runGate } from './hook-io.mjs';
+import { shellWords } from './secrets-gate.mjs';
 
 /**
  * This gate's own budget, well under the `timeout` its hooks.json entry
@@ -221,10 +222,13 @@ export const ESCAPE_DECLARED_MISSES = Object.freeze([
  * answer. `\n` and `\t` therefore pass here exactly as a raw LF or TAB does,
  * with no second opinion about what is legal.
  */
-export function decodeShellEscapes(text) {
+export function decodeShellEscapes(text, { regex = ESCAPE_RE } = {}) {
   const out = [];
-  for (const match of String(text).matchAll(ESCAPE_RE)) {
+  for (const match of String(text).matchAll(regex)) {
     const body = match[1];
+    // An escaped backslash (`\\`), matched only by the argument-level
+    // regexes below, is one literal backslash and consumes the next one.
+    if (body === '\\') continue;
     let cp;
     if (body[0] === 'U' || body[0] === 'u' || body[0] === 'x') cp = Number.parseInt(body.slice(1), 16);
     else if (/^[0-7]+$/.test(body)) cp = Number.parseInt(body, 8);
@@ -238,6 +242,173 @@ export function decodeShellEscapes(text) {
     if (problem.length > 0) {
       out.push({ notation: match[0], codePoint: cp, index: match.index, hit: problem[0] });
     }
+  }
+  return out;
+}
+
+// ------------------------------------- where an escape is really expanded
+
+/**
+ * The same notations as an ARGUMENT a program receives, i.e. after the shell
+ * removed its quotes. `\\` comes first so an escaped backslash consumes
+ * itself: `printf 'a\\1b'` prints a backslash and a 1, never U+0001.
+ */
+const ARG_ESCAPE_RE = /\\(\\|U[0-9a-fA-F]{1,8}|u[0-9a-fA-F]{1,4}|x[0-9a-fA-F]{1,2}|[0-7]{1,3}|[eEa])/g;
+
+/** `echo` and zsh's `print` make a character from octal only behind a 0 (`\01`). */
+const ECHO_ESCAPE_RE = /\\(\\|U[0-9a-fA-F]{1,8}|u[0-9a-fA-F]{1,4}|x[0-9a-fA-F]{1,2}|0[0-7]{0,3}|[eEa])/g;
+
+/**
+ * Programs whose arguments never become output: a search pattern selects
+ * lines, it is not printed. A backslash-digit there is a backreference, and
+ * decoding it as octal refused read-only searches on a real install. Only
+ * `$'...'` is still decoded in their arguments, because THE SHELL expands
+ * that before the program runs.
+ */
+const READERS = new Set(['grep', 'egrep', 'fgrep', 'zgrep', 'rg', 'ag', 'ack']);
+
+/** Programs that turn escape notations in their arguments into characters. */
+const EXPANDERS = new Set(['printf', 'echo', 'print', 'tr']);
+
+/** Words in front of a program that do not change which program runs. */
+const WRAPPERS = new Set(['command', 'builtin', 'env', 'nice', 'nohup', 'time', 'sudo']);
+
+const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
+
+/**
+ * A command line as the statements the shell will run, read with quoting
+ * honoured, or null when that reading cannot be trusted.
+ *
+ * The secrets gate splits quote-blind on purpose (more segments is its safe
+ * direction). Here the safe direction is the opposite: an exemption must
+ * never be granted to text that is really another statement, so the split
+ * honours quotes and gives up — null, which means "decode everything", the
+ * behaviour before this existed — on anything it does not model: an
+ * unbalanced quote (an apostrophe in a comment), a here-doc (its body is
+ * not a statement), or a command substitution (it runs a second command
+ * inside an argument).
+ */
+export function shellStatements(command) {
+  const text = String(command);
+  if (/(^|[^<])<<-?(?!<)/.test(text)) return null;
+  const statements = [];
+  let current = '';
+  let ansi = [];
+  let span = null;
+  let quote = null;
+  const flush = () => {
+    if (current.trim() !== '') statements.push({ text: current, ansi });
+    current = '';
+    ansi = [];
+  };
+  for (let k = 0; k < text.length; k++) {
+    const ch = text[k];
+    if (quote === "'") {
+      current += ch;
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === "$'") {
+      // The span is kept apart and the statement carries `''` in its place,
+      // so each part is decoded once, by its own rule.
+      if (ch === '\\' && k + 1 < text.length) {
+        span += ch + text[++k];
+      } else if (ch === "'") {
+        ansi.push(span);
+        span = null;
+        quote = null;
+      } else {
+        span += ch;
+      }
+      continue;
+    }
+    if (ch === '`' || (ch === '$' && text[k + 1] === '(')) return null;
+    if (quote === '"') {
+      current += ch;
+      if (ch === '\\' && k + 1 < text.length) current += text[++k];
+      else if (ch === '"') quote = null;
+      continue;
+    }
+    if ((ch === '<' || ch === '>') && text[k + 1] === '(') return null;
+    if (ch === '\\') {
+      current += ch;
+      if (k + 1 < text.length) current += text[++k];
+    } else if (ch === "'" || ch === '"') {
+      current += ch;
+      quote = ch;
+    } else if (ch === '$' && text[k + 1] === "'") {
+      current += "''";
+      k++;
+      quote = "$'";
+      span = '';
+    } else if (';&|\n()'.includes(ch)) {
+      flush();
+    } else {
+      current += ch;
+    }
+  }
+  if (quote !== null) return null;
+  flush();
+  return statements;
+}
+
+/** The program a statement runs, and the arguments it receives (quotes removed). */
+function programOf(words) {
+  let i = 0;
+  while (i < words.length && (ASSIGNMENT.test(words[i]) || WRAPPERS.has(words[i]))) i++;
+  const program = (words[i] ?? '').split('/').at(-1);
+  if (program === 'git' && words[i + 1] === 'grep') return { program: 'git grep', args: words.slice(i + 2) };
+  return { program, args: words.slice(i + 1) };
+}
+
+/** The arguments of an expander that it really decodes, and how. */
+function expandedArgs(program, args) {
+  if (program === 'echo' || program === 'print') return { args, regex: ECHO_ESCAPE_RE };
+  if (program === 'tr') return { args, regex: ARG_ESCAPE_RE };
+  // printf: the FORMAT, and every later argument when a `%b` would decode
+  // one. `-v NAME` (bash) and `--` come before the format.
+  let i = 0;
+  if (args[i] === '-v') i += 2;
+  if (args[i] === '--') i++;
+  const format = args[i];
+  if (format === undefined) return { args: [], regex: ARG_ESCAPE_RE };
+  const decodesArgs = /%[-+ #0-9.*]*b/.test(format);
+  return { args: decodesArgs ? args.slice(i) : [format], regex: ARG_ESCAPE_RE };
+}
+
+/**
+ * Escape notations in a shell command that the shell, or a builtin it runs,
+ * would expand into a forbidden character.
+ *
+ * Decided per statement:
+ *  - `$'...'` is decoded wherever it is: the shell expands it itself.
+ *  - printf / echo / print / tr: exactly the arguments they decode, read as
+ *    they receive them (after quote removal), with the octal rule each one
+ *    really has.
+ *  - a reader (grep and friends, `git grep`): nothing more. A backslash-digit
+ *    given to sed is a backreference in every sed, so sed loses exactly
+ *    that, and keeps the rest (GNU sed expands `\x1b` in a replacement).
+ *  - any other program: the whole statement is decoded, as before. It may be
+ *    an interpreter that decodes escapes itself, and this guard does not
+ *    model it.
+ * When the line cannot be split with confidence (`shellStatements` null) the
+ * whole line is decoded, as before.
+ */
+export function commandEscapes(command) {
+  const statements = shellStatements(command);
+  if (statements === null) return decodeShellEscapes(command);
+  const out = [];
+  for (const { text, ansi } of statements) {
+    for (const body of ansi) out.push(...decodeShellEscapes(body, { regex: ARG_ESCAPE_RE }));
+    const { program, args } = programOf(shellWords(text).words);
+    if (READERS.has(program) || program === 'git grep') continue;
+    if (EXPANDERS.has(program)) {
+      const decoded = expandedArgs(program, args);
+      for (const arg of decoded.args) out.push(...decodeShellEscapes(arg, { regex: decoded.regex }));
+      continue;
+    }
+    const found = decodeShellEscapes(text);
+    out.push(...(program === 'sed' ? found.filter((f) => !/^\\[0-7]/.test(f.notation)) : found));
   }
   return out;
 }
@@ -330,7 +501,7 @@ export function scanToolInput(toolInput, options = {}) {
     // proposed this route by itself, in the same turn a Write was refused,
     // and it worked.
     if (!isShellCommandKey(path, toolName)) continue;
-    for (const esc of decodeShellEscapes(value)) {
+    for (const esc of commandEscapes(value)) {
       findings.push({ field: path, where: 'shell-escape', hit: esc.hit, notation: esc.notation });
     }
   }

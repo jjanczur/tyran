@@ -475,6 +475,12 @@ const LITERAL_VALUE = /^[A-Za-z0-9_./@%+=:,-]+$/;
 /** `cd`/`pushd` whose whole argument is one variable: `$W`, `${W}`, `"$W"`, `"${W}"`. */
 const CD_VARIABLE = /^(\s*(?:cd|pushd)\s+)(?:"\$\{([A-Za-z_]\w*)\}"|"\$([A-Za-z_]\w*)"|\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*))(\s*)$/;
 
+/** Words that open or close a compound command, or a function body. */
+const COMPOUND_WORDS = new Set([
+  'if', 'then', 'else', 'elif', 'fi', 'for', 'select', 'while', 'until', 'do', 'done', 'case', 'esac',
+  'function', '{', '}', '!', '[[',
+]);
+
 /** A statement that is one assignment and nothing else, `export` allowed. */
 const WHOLE_ASSIGNMENT = /^\s*(?:export\s+)?([A-Za-z_]\w*)=(\S*)\s*$/;
 
@@ -534,6 +540,13 @@ export function substituteLiteralVariables(command) {
   }
   if (quote !== null) return text;
   close(text.length);
+  // A compound command runs its body conditionally or repeatedly, even when
+  // the body sits on lines of its own (`if c; then\nW=/x\nfi`). Not modelled:
+  // the line is walked as written, and the `cd` is refused as before.
+  for (const st of statements) {
+    const first = text.slice(st.start, st.end).trim().split(/\s+/)[0];
+    if (COMPOUND_WORDS.has(first)) return text;
+  }
 
   const vars = new Map();
   let out = '';
@@ -547,6 +560,12 @@ export function substituteLiteralVariables(command) {
     }
     const body = text.slice(st.start, st.end);
     const assigned = WHOLE_ASSIGNMENT.exec(body);
+    // Recorded only when the assignment's OWN leading separator says it ran:
+    // `true || W=/x`, `x | W=/x` and `> W=/x` did not set W in this shell.
+    if (assigned !== null && !(sep === '' || sep === '&&' || /^[;\n]+$/.test(sep))) {
+      vars.delete(assigned[1]);
+      continue;
+    }
     if (assigned !== null) {
       const words = shellWords(body.trim()).words;
       const value = words.at(-1).slice(assigned[1].length + 1);

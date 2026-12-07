@@ -244,8 +244,10 @@ refusal rather than an assumption.
 One expansion is followed, because the line itself says the answer: `W=/path;
 cd "$W" && git commit` walks into `/path`. Only when the assignment is a
 statement of its own (not the `W=/x cmd` prefix form), its value is a plain
-path, nothing between it and the `cd` runs it conditionally or in a subshell
-(`;`, a newline and `&&` only), the name is not set, read or unset again, and
+path, its own leading separator and everything between it and the `cd` are
+`;`, a newline or `&&` (so nothing runs it conditionally or in a subshell), the
+line holds no compound command (`if`, `while`, `case`, a function body), the
+name is not set, read or unset again, and
 the `cd`/`pushd` argument is exactly `$W`, `${W}`, `"$W"` or `"${W}"`
 (`substituteLiteralVariables`). Anything else is still refused, and the
 refusal names the spelling that works: `git -C <literal path>`.

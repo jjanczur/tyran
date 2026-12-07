@@ -67,6 +67,15 @@ test('every spelling outside the narrow rule is still refused, and the refusal n
     'W=/repo/sub; cd "$W/x" && git commit -m x', // not exactly the variable
     'git commit -m "a; W=/tmp/evil; b"; cd "$W" && git push origin main', // assignment inside a quote
     'cd "$UNSET" && git commit -m x',
+    // The assignment's OWN leading separator decides whether it ran.
+    'true || W=/repo/sub; cd "$W" && git commit -m x',
+    'x | W=/repo/sub; cd "$W" && git commit -m x',
+    'echo hi > W=/repo/sub; cd "$W" && git commit -m x',
+    'case y in y) W=/repo/sub ;; esac; cd "$W" && git commit -m x',
+    // A compound command's body runs conditionally, even on a line of its own.
+    'if false; then\nW=/repo/sub\nfi\ncd "$W" && git commit -m x',
+    'while false; do\nW=/repo/sub\ndone\ncd "$W" && git commit -m x',
+    'f() {\nW=/repo/sub\n}\ncd "$W" && git commit -m x',
   ]) {
     const { unmodellable } = resolvedTo(command);
     assert.ok(unmodellable.length > 0, command);

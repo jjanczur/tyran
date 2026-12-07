@@ -392,6 +392,9 @@ export function shellStatements(command) {
       k++;
       quote = "$'";
       span = '';
+    } else if ((ch === '&' && (/[<>]$/.test(current) || text[k + 1] === '>')) || (ch === '|' && />$/.test(current))) {
+      // A redirection, not a separator: `2>&1`, `>&2`, `<&3`, `&>f`, `>|f`.
+      current += ch;
     } else if (';&|\n'.includes(ch)) {
       flush();
     } else {
@@ -555,13 +558,16 @@ function sedScripts(args) {
  *    ripgrep without `--pre`; sort without `--compress-program`;
  *  - sed only with scripts `sedScriptIsPlain` accepts, given on the line.
  */
-function plainStatements(command) {
+function plainStatements(command, statements) {
   const text = String(command);
   if (/\$\{?_/.test(text)) return null;
-  const statements = shellStatements(text);
   if (statements === null) return null;
   const out = [];
   for (const statement of statements) {
+    // The span is blanked to `''` in the statement text, so every check
+    // below would read a different word than the shell runs:
+    // `$'./'grep` is `./grep`, `git grep $'-O'...` hides the pager option.
+    if (statement.ansi.length > 0) return null;
     const words = shellWords(statement.text).words;
     let i = 0;
     while (i < words.length && LOCALE_ASSIGNMENT.test(words[i])) i++;
@@ -594,18 +600,8 @@ function ansiValue(body) {
   );
 }
 
-/**
- * Escapes in a `$'...'` body, read twice: as the shell expands it, and once
- * more, because what it hands on can be a notation again — `$'\\x1b'`
- * becomes `\x1b`, which printf, python or perl then expand.
- */
-function ansiEscapes(body) {
-  return [...decodeShellEscapes(body, { regex: ARG_ESCAPE_RE }), ...decodeShellEscapes(ansiValue(body))];
-}
-
 /** The format of a printf statement when it is beyond doubt plain and prints its arguments as they are, else null. */
-function plainPrintfFormat(text, ansi) {
-  if (ansi.length > 0) return null;
+function plainPrintfFormat(text) {
   const m = PLAIN_PRINTF.exec(text);
   if (m === null) return null;
   const format = m[1] ?? m[2] ?? m[3];
@@ -616,9 +612,8 @@ function plainPrintfFormat(text, ansi) {
  * Escape notations in a shell command that the shell, or a builtin it runs,
  * would expand into a forbidden character.
  *
- * When the line is one of the narrow shapes `plainStatements` accepts, it is
- * decided per statement:
- *  - `$'...'` is decoded wherever it is, and its value decoded once more.
+ * When the line is one of the narrow shapes `plainStatements` accepts (which
+ * holds no `$'...'`), it is decided per statement:
  *  - printf: only its format, when the format is plainly the first word and
  *    prints its arguments as they are; otherwise the whole statement.
  *  - echo / print / tr: their arguments as they receive them, with the octal
@@ -628,18 +623,26 @@ function plainPrintfFormat(text, ansi) {
  *    script is a backreference in every sed, so sed loses exactly that and
  *    keeps the rest (GNU sed expands `\x1b` in a replacement).
  *  - any other program on the list: the whole statement, as before.
- * Any other line is decoded whole, exactly as before.
+ * Any other line is decoded whole, exactly as before, and the value of each
+ * `$'...'` in it once more: what it hands on can be a notation again
+ * (`$'\\x1b'` becomes `\x1b`, which printf, python or perl then expand).
  */
 export function commandEscapes(command) {
-  const statements = plainStatements(command);
-  if (statements === null) return decodeShellEscapes(command);
+  const split = shellStatements(command);
+  const statements = plainStatements(command, split);
+  if (statements === null) {
+    // The whole line, as before, and every `$'...'` value read once more,
+    // which the whole-line reading alone does not do: `$'\134033'` hands
+    // printf the notation `\033`.
+    const values = (split ?? []).flatMap((st) => st.ansi).flatMap((body) => decodeShellEscapes(ansiValue(body)));
+    return [...decodeShellEscapes(command), ...values];
+  }
   const out = [];
-  for (const { text, ansi, program, args } of statements) {
-    for (const body of ansi) out.push(...ansiEscapes(body));
+  for (const { text, program, args } of statements) {
     if (program === 'git' && args[0] === 'grep') continue;
     if (READERS.has(program) && !(program === 'rg' && args.some((a) => RG_PRINTED_OPTIONS.test(a)))) continue;
     if (program === 'printf') {
-      const format = plainPrintfFormat(text, ansi);
+      const format = plainPrintfFormat(text);
       out.push(...(format === null ? decodeShellEscapes(text) : decodeShellEscapes(format, { regex: ARG_ESCAPE_RE })));
       continue;
     }

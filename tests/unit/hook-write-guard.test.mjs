@@ -469,9 +469,9 @@ test('an unbalanced quote or a here-doc falls back to decoding the whole line', 
 });
 
 /**
- * Review of 522f420 (CHANGES-REQUESTED): every line below was refused by
- * main, passed by the per-statement reading, and — run under bash, zsh or
- * sh — wrote U+001B into a file. Each is a way for a reader's text, or a
+ * Review of 522f420 (CHANGES-REQUESTED): every line below but D13 was
+ * refused by main and passed by the per-statement reading; run under bash,
+ * zsh or sh it wrote U+001B into a file (D06 and D07 under GNU sed only). Each is a way for a reader's text, or a
  * printf argument, to reach something that decodes it: a function or alias
  * named like a reader, a reader that is really a symlink, `git grep -O`, GNU
  * sed's `e`, `$_`, `read`, a pipe into a shell or xargs, a `$'...'` value
@@ -479,7 +479,7 @@ test('an unbalanced quote or a here-doc falls back to decoding the whole line', 
  * word. The narrow reading is now granted only to lines it can read with
  * certainty; everything here is back to main's verdict.
  */
-test('RED: the 25 lines the review of 522f420 ran to a control character are refused', () => {
+test('RED: the lines the review of 522f420 ran to a control character are refused', () => {
   const nl = '\n';
   const cases = [
     ['C02', String.raw`printf $'\\x1b' > f`],
@@ -509,8 +509,8 @@ test('RED: the 25 lines the review of 522f420 ran to a control character are ref
     ['C22', String.raw`printf '%s' '\033' | { read -r x; printf "$x" > f; }`],
     ['C56', String.raw`printf '%s' '\033' > t; read -r x < t; printf "$x" > f`],
     ['C24', String.raw`echo '\\033' | xargs printf > f`],
-    // Not a reproducer from the review, the same family: a `$'...'` octal
-    // that spells a backslash, so the value is a notation again.
+    // Main passes this one; the same family: a `$'...'` octal that spells
+    // a backslash, so the value is a notation again.
     ['D13', String.raw`printf $'\134033' > f`],
   ];
   for (const [id, command] of cases) {
@@ -533,6 +533,13 @@ test('RED: what makes a line too wide for the narrow reading falls back to main'
     String.raw`sed -f p '\1'`,
     String.raw`sed -e p -f more.sed '\1'`,
     String.raw`zgrep '\033' f.gz`,
+    // A `$'...'` span is blanked in the statement the checks read, so a line
+    // carrying one is never read narrowly: `$'./'grep` runs `./grep`, and
+    // `$'-O'` hides git grep's pager option from the option check.
+    String.raw`$'./'grep '\033' > f`,
+    String.raw`git grep $'-O''printf "\033" > f; :' hello`,
+    String.raw`rg $'--pre''=sh' x '\1'`,
+    String.raw`$'/bin/'echo -e '\33' > f`,
   ];
   for (const command of cases) {
     assert.equal(judge({ tool_name: 'Bash', tool_input: { command } }).decision, 'deny', command);
@@ -549,6 +556,10 @@ test('GREEN: the narrow forms still pass — a plain reader, a plain sed, a plai
     String.raw`sed -n 's/^\(.*\)$/\1/p' f`,
     String.raw`sed -i 's/\(a\)\1/\1/' file`,
     String.raw`printf '%s %d\n' '\033' 3 > notation.txt`,
+    // A redirection's `&` and `|` are not separators: no statement `1`.
+    String.raw`grep -E '(a)\1' f 2>&1 | head`,
+    String.raw`grep -E '(a)\1' f &>/dev/null && echo found`,
+    String.raw`grep -E '(a)\1' f >| hits.txt`,
   ];
   for (const command of fine) {
     assert.equal(judge({ tool_name: 'Bash', tool_input: { command } }), PASS, command);

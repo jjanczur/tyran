@@ -633,8 +633,9 @@ control character in a file. A line is read per statement only when all of
 these hold:
 
 - the split is certain: no command or process substitution, here-doc,
-  comment, unbalanced quote, subshell, `{ … }` group, function body or brace
-  expansion;
+  comment, unbalanced quote, subshell, `{ … }` group, function body, brace
+  expansion or `$'…'` (a redirection's `&` or `|`, as in `2>&1`, is not a
+  separator);
 - no `$_`, which hands one statement's last argument to the next;
 - every statement starts with a bare program from a fixed list — the readers
   `grep`, `egrep`, `fgrep`, `rg`, read-only `git` subcommands (`grep`, `diff`,
@@ -652,9 +653,10 @@ these hold:
   commands `p d P D n N h H g G x = q Q` and `{ }` — no `e`, `w`, `r`, `a`,
   `i`, `c`, `y`; no option after an operand.
 
-In such a line: `$'…'` is decoded wherever it is, and its value decoded once
-more (`$'\\x1b'` hands printf the notation `\x1b`); a reader's arguments are
-not decoded — except `rg` with a separator option (`--field-match-separator`
+Any other line is decoded whole, and the value of each `$'…'` in it is
+decoded once more, because it can be a notation again (`$'\\x1b'` hands
+printf the notation `\x1b`). In a line read per statement, a reader's
+arguments are not decoded — except `rg` with a separator option (`--field-match-separator`
 and its siblings), whose value is printed with escapes decoded, measured;
 `sed` keeps every rule except backslash-digit, a backreference in every sed;
 `printf` decodes only its format when the format is plainly the first word

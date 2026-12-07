@@ -36,11 +36,26 @@ default; `.tyran/config.yaml` may set 1..20. The top is measured end to end
 at 24 MiB it once overran. Past the ceiling or the deadline the gate still
 refuses, and the refusal names the knob.
 
-**secrets-gate and policy-gate: `W=/path; cd "$W" && git ...`.** A literal
-assignment earlier on the same line is followed when it surely ran (its own
-statement, separators `;`, newline or `&&`, no compound command, not
-reassigned). Everything else is refused as before, and the refusal now names
-`git -C <literal path>`.
+**secrets-gate and policy-gate: `W=/path; cd "$W" && git ...`.** One narrow
+form is followed: exactly one assignment statement `W=<plain path>` on the
+line, used as the double-quoted `cd "$W"` after `;`, a newline or `&&`
+straight behind it, on a line with no builtin that can change a variable or
+what `cd` does (`export`, `declare`, `printf -v`, `read`, `alias`, `eval`,
+`shopt`, ...), no `IFS`, `CDPATH` or `$'...'`, and no compound command,
+function, group, subshell, pipe, `||` or background `&`. Everything else is
+refused as before, and the refusal now names `git -C <literal path>`. The
+first version of this followed more, and review measured two lines that then
+committed a key in another directory.
+
+**secrets-gate and policy-gate: a `cd` that may not have run, and `CDPATH`.**
+Also true on main, in the literal form: `false && cd clean && git commit -m x;
+git commit -m y` scanned `clean` while the second commit ran where the shell
+still was, and `CDPATH=evil; cd clean && git commit` scanned `clean` while
+bash committed in `evil/clean`. A `cd` behind `&&` or `||`, in a pipe, a
+group or the background, or into a directory that does not exist, now moves
+the walk only for the rest of its own `&&` chain, and a git command after the
+chain ends is refused; a relative `cd` on a line that sets `CDPATH` is
+refused.
 
 **The permissive profile: `boundaries.preset: permissive`.** For a repository
 where agents are meant to change anything. The policy gate and the write

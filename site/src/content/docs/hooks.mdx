@@ -288,16 +288,25 @@ stack, and anything that could move the shell in a way that model cannot
 follow — `eval`, `source`, `. FILE`, `cd -`, a path needing expansion — is a
 refusal rather than an assumption.
 
+A `cd` that might not have run is not assumed to have run. Behind `&&` or
+`||`, in a pipe, a group or the background, or into a directory that does not
+exist, it moves the walk only for the rest of its own `&&` chain; a git
+command after the chain ends (`false && cd x; git commit`) is refused, because
+the shell may still be where it was. A relative `cd` on a line that sets
+`CDPATH` is refused too: `CDPATH` decides where it lands.
+
 One expansion is followed, because the line itself says the answer: `W=/path;
-cd "$W" && git commit` walks into `/path`. Only when the assignment is a
-statement of its own (not the `W=/x cmd` prefix form), its value is a plain
-path, its own leading separator and everything between it and the `cd` are
-`;`, a newline or `&&` (so nothing runs it conditionally or in a subshell), the
-line holds no compound command (`if`, `while`, `case`, a function body), the
-name is not set, read or unset again, and
-the `cd`/`pushd` argument is exactly `$W`, `${W}`, `"$W"` or `"${W}"`
-(`substituteLiteralVariables`). Anything else is still refused, and the
-refusal names the spelling that works: `git -C <literal path>`.
+cd "$W" && git commit` walks into `/path`. Only one narrow form
+(`substituteLiteralVariables`): the line holds exactly one assignment
+statement, `W=<plain path>`, at the head of a statement that surely runs; every
+mention of `$W` is the double-quoted `"$W"` or `"${W}"`; the `cd`/`pushd`
+argument is exactly that, after `;`, a newline, or `&&` straight behind the
+assignment; and nothing on the line can change the variable or what `cd`
+does — no `IFS`, `CDPATH`, `$'…'`, `export`, `declare`, `printf -v`, `read`,
+`alias`, `eval`, `shopt` or other builtin that can, no compound command,
+function, group, subshell, pipe, `||`, background `&`, here-doc or command
+substitution. Anything else is refused exactly as before, and the refusal
+names the spelling that works: `git -C <literal path>`.
 
 ### The same scan in CI
 

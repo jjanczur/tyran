@@ -15,7 +15,12 @@
  *  - nothing between it and the use runs it conditionally or in a subshell
  *    (`false && W=/x; cd $W`, `(W=/x); cd $W`, `W=/x | cat; cd $W`);
  *  - the name is not assigned, read, unset or looped over again before the use;
- *  - the use is `cd`/`pushd` with exactly `$W`, `${W}`, `"$W"` or `"${W}"`.
+ *  - the use is `cd`/`pushd` with exactly `"$W"` or `"${W}"`.
+ *
+ * Narrowed after review of 522f420 (see `substituteLiteralVariables`): one
+ * assignment on the line, no builtin that can change a variable or `cd`, no
+ * `IFS`, `CDPATH`, `$'...'`, pipe, `||`, group or subshell, and a `cd` that
+ * surely runs.
  */
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -38,20 +43,92 @@ const resolvedTo = (command, start = '/start') => {
 test('a literal assignment earlier on the line resolves the `cd` that uses it', () => {
   for (const command of [
     'W=/repo/sub; cd "$W" && git commit -m x',
-    'W=/repo/sub && cd $W && git commit -m x',
+    'W=/repo/sub && cd "$W" && git commit -m x',
     'W=/repo/sub\ncd "${W}" && git commit -m x',
-    "W='/repo/sub'; cd ${W} && git commit -m x",
-    'export W=/repo/sub; cd "$W" && git commit -m x',
-    'A=/repo; W=/repo/sub; cd "$W" && git commit -m x',
-    'W=sub; cd /repo && cd "$W" && git commit -m x',
+    "W='/repo/sub'; cd \"${W}\" && git commit -m x",
+    'W=/repo/sub; cd "$W" && git commit -m x 2>&1',
   ]) {
     assert.deepEqual(resolvedTo(command), { dirs: ['/repo/sub'], unmodellable: [] }, command);
   }
 });
 
+/**
+ * Review of 522f420: six lines where the first version followed the variable
+ * and a real shell then committed in ANOTHER directory (E1, E3 measured
+ * COMMITTED in `dirty`), or where nothing on the line proved the `cd` ran.
+ * Each now behaves exactly as main: the `cd` is not followed, and a commit
+ * that depends on it is refused.
+ */
+test('E1-E6: a line that can change the variable, or skip the cd, is not followed', () => {
+  for (const [id, command] of [
+    ['E1', "W=/repo/clean; export $'\\x57=/repo/dirty'; cd \"$W\" && git commit -q -m x"],
+    ['E2', 'n=W; W=/repo/clean; printf -v "$n" /repo/dirty; cd "$W" && git commit -q -m x'],
+    ['E3', 'IFS=a; W=/repo/dirtyaclean; cd $W && git commit -q -m x'],
+    ['E4', 'CDPATH=/evil; W=clean; cd "$W" && git commit -q -m x'],
+    ['E5', 'false && W=/repo/clean && cd "$W" && git commit -q -m x; git commit -q -m y'],
+    ['E6', "alias s='W=/repo/dirty'\nW=/repo/clean\ns\ncd \"$W\" && git commit -q -m x"],
+  ]) {
+    assert.ok(resolvedTo(command).unmodellable.length > 0, `${id}: ${command}`);
+  }
+  // Each of the line-wide conditions on its own, with nothing else to catch the line.
+  for (const command of [
+    "W=/repo/sub; echo $'x'; cd \"$W\" && git commit -m x", // `$'...'` anywhere
+    'IFS=a true; W=/repo/sub; cd "$W" && git commit -m x', // IFS, even as a prefix
+    // zsh accepts a brace body without `;`, and `f` can reassign W in this
+    // shell without the line ever naming W (N=W in the environment).
+    'W=/repo/sub; f() { typeset -g "$N=/repo/x" }; f; cd "$W" && git commit -m x',
+    // a program spelled through an expansion may be `read W`
+    'W=/repo/sub; $CMD; cd "$W" && git commit -m x',
+    // POSIX sh keeps a prefix assignment made in front of a special builtin
+    'W=/repo/sub; W=/repo/dirty :; cd "$W" && git commit -m x',
+  ]) {
+    assert.equal(substituteLiteralVariables(command), command, command);
+    assert.ok(resolvedTo(command).unmodellable.length > 0, command);
+  }
+});
+
+test('E4/E5 in the literal form, which main passed too, are refused the same way', () => {
+  // CDPATH set on the line: `cd clean` lands in /evil/clean when that exists.
+  assert.ok(resolvedTo('CDPATH=/evil; cd clean && git commit -q -m x').unmodellable.length > 0);
+  // ... but a path that CDPATH never applies to is still followed.
+  assert.deepEqual(resolvedTo('CDPATH=/evil; cd ./clean && git commit -q -m x'), {
+    dirs: ['/start/clean'],
+    unmodellable: [],
+  });
+  // A cd behind `false &&` never ran, and the commit after `;` runs where the
+  // shell still is. Measured on main: it scanned `clean` and passed.
+  for (const command of [
+    'false && cd /tmp && git commit -q -m x; git commit -q -m y',
+    'git fetch && cd /tmp || git commit -q -m y',
+    'cd /tmp | cat; git commit -q -m y',
+    'cd /tmp & git commit -q -m y',
+    '(cd /tmp); git commit -q -m y',
+    'cd /no/such/dir/anywhere && make; git commit -q -m y',
+  ]) {
+    assert.ok(resolvedTo(command).unmodellable.length > 0, command);
+  }
+  // Inside its own `&&` chain the cd is right either way, and an absolute cd
+  // that surely ran makes the directory known again.
+  assert.deepEqual(resolvedTo('false && cd /tmp && git commit -q -m x'), { dirs: ['/tmp'], unmodellable: [] });
+  assert.deepEqual(resolvedTo('false && cd /tmp; cd /usr; git commit -q -m y'), { dirs: ['/usr'], unmodellable: [] });
+  assert.deepEqual(resolvedTo('cd /tmp; git commit -q -m y'), { dirs: ['/tmp'], unmodellable: [] });
+});
+
 test('every spelling outside the narrow rule is still refused, and the refusal names git -C', () => {
   for (const command of [
     'W=/repo/sub cd "$W" && git commit -m x', // prefix form: W is set for cd only
+    // Review of 522f420: only the narrow form is followed.
+    'W=/repo/sub && cd $W && git commit -m x', // unquoted: IFS splits it, a glob expands it
+    "W='/repo/sub'; cd ${W} && git commit -m x",
+    'export W=/repo/sub; cd "$W" && git commit -m x', // export: not a plain assignment
+    'A=/repo; W=/repo/sub; cd "$W" && git commit -m x', // two assignments on the line
+    'W=sub; cd /repo && cd "$W" && git commit -m x', // the cd runs only if the first one did
+    'W=/repo/sub; git fetch && cd "$W" && git commit -m x', // likewise
+    'W=/repo/sub; echo $W; cd "$W" && git commit -m x', // an unquoted mention elsewhere
+    'W=/repo/sub; declare -n R=W; R=/x; cd "$W" && git commit -m x',
+    'W=/repo/sub; time read W; cd "$W" && git commit -m x',
+    'W=/repo/sub; $X W; cd "$W" && git commit -m x', // a program spelled through a variable
+    'W=/repo/sub; shopt -s cdable_vars; cd "$W" && git commit -m x',
     'false && W=/repo/sub; cd "$W" && git commit -m x', // conditional, then a new statement
     '(W=/repo/sub); cd "$W" && git commit -m x', // subshell
     'W=/repo/sub | cat; cd "$W" && git commit -m x', // pipeline member

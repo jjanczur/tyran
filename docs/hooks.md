@@ -245,15 +245,26 @@ A `cd` that might not have run is not assumed to have run. Behind `&&` or
 `||`, in a pipe, a group or the background, or into a directory that does not
 exist, it moves the walk only for the rest of its own `&&` chain; a git
 command after the chain ends (`false && cd x; git commit`) is refused, because
-the shell may still be where it was. A `cd` after a command that may have
-changed the file system (anything but a few readers, `git add`/`commit`/
-`status` and the like: `mv`, `rm`, `mkdir`, `chmod`, a script, a checkout)
-leaves the directory of what follows unknown, because the walk looks at the
-directory when the hook runs, not when the `cd` does. A relative `cd` on a
-line that sets `CDPATH` is refused too: `CDPATH` decides where it lands. zsh's
-`chdir` is walked as `cd`.
+the shell may still be where it was. A relative `cd` on a line that sets
+`CDPATH` is refused too: `CDPATH` decides where it lands. After `chdir` the
+directory is unknown: it is `cd` in zsh and "command not found" in bash and
+sh, and the gate cannot tell which shell runs the line.
 
 `cd "$W"` is still refused, whatever set `W`: write the literal path.
+
+**Known gaps of the directory walk** — each passes, as on main:
+
+- A directory moved, re-created or made unreadable earlier on the same line
+  (`mv clean gone; cd clean; git commit`): the walk looks at it when the hook
+  runs, not when the `cd` does.
+- A file-system change after the `cd` (`cd clean && mv .git ../x && git
+  commit`): the commit can land in the repository above.
+- `CDPATH` from the environment: only a `CDPATH` set on the line is seen.
+- A program that runs text before the `cd` (`rg --pre`, `git fetch
+  --upload-pack`, `git push --receive-pack`, a script) can do any of the above.
+- A redirection into `.git` earlier on the line (a gitfile, `.git/index`,
+  `objects/info/alternates`) changes which repository or index the commit
+  uses.
 
 ### The same scan in CI
 

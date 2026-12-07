@@ -14,11 +14,10 @@
  *  - a `cd` that may not have run (behind `&&`/`||`, in a pipe, a group or
  *    the background, into a directory that does not exist) moves the walk
  *    only for the rest of its own `&&` chain;
- *  - a `cd` after a command that may have changed the file system (`mv`,
- *    `rm`, `mkdir`, `chmod`, a script) makes the directory of what follows
- *    unknown, because the walk checks the directory when the hook runs;
  *  - a relative `cd` on a line that sets `CDPATH` is refused;
- *  - zsh's `chdir` is walked as `cd`.
+ *  - after `chdir` (zsh only) the directory is unknown.
+ * A `cd` after a command that changed the file system is followed as on main:
+ * a declared gap (docs/hooks.md, "Known gaps").
  */
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -124,41 +123,49 @@ test('E4/E5 in the literal form, which main passed, are refused', () => {
 });
 
 /**
- * Round two, MUST-3, in the literal form (H1b, H2b, I6b). Main passes all
- * three: the walk checks `clean` when the hook runs, when it is still the
- * repository; by the time the `cd` runs it is gone, locked, or a plain
- * directory inside the repository above.
+ * Round two, MUST-3, in the literal form (H1b, H2b, I6b): the walk checks
+ * `clean` when the hook runs; by the time the `cd` runs an earlier command
+ * may have moved, locked or re-created it. Main follows these lines, and so
+ * does this branch: a rule that refused them refused every "run the tests,
+ * cd, commit" line too, and did not hold against `rg --pre` or a redirection
+ * into `.git` (review of cd97bbc). They are DECLARED gaps in docs/hooks.md,
+ * pinned here as main's behaviour so a change to it is deliberate.
  */
-test('a cd after a command that may have changed the file system leaves the directory unknown', () => {
+test('declared gap: a cd after a file-system change is followed, as on main', () => {
   for (const command of [
     'mv clean gone; cd clean; git commit -q -m x',
     'chmod 000 clean; cd clean; git commit -q -m x',
     'mv clean gone; mkdir clean; cd clean && git commit -q -m x',
-    './build.sh; cd /usr && git commit -q -m x', // a script may do the same
-    'git checkout other; cd clean && git commit -q -m x', // so may a checkout
   ]) {
-    assert.ok(resolvedTo(command, tree()).unmodellable.length > 0, command);
+    const dir = tree();
+    assert.deepEqual(resolvedTo(command, dir), { dirs: [join(dir, 'clean')], unmodellable: [] }, command);
   }
-  // Commands that cannot move a directory do not count.
+  // The everyday shape the rule refused: run something, cd, commit.
   const dir = tree();
-  assert.deepEqual(resolvedTo('git add -A && git status; cd clean && git commit -q -m x', dir), {
-    dirs: [join(dir, 'clean')],
-    unmodellable: [],
-  });
-  // A redirection target is a file, not a command.
-  assert.deepEqual(resolvedTo('echo x > notes.txt; cd clean && git commit -q -m x', dir), {
+  assert.deepEqual(resolvedTo('npm test && cd clean && git add f.txt && git commit -m x', dir), {
     dirs: [join(dir, 'clean')],
     unmodellable: [],
   });
 });
 
-test("zsh's chdir is walked as cd (round two, S-1)", () => {
+/**
+ * Review of cd97bbc, MUST-1: `chdir` exists only in zsh. In bash and sh it is
+ * "command not found" and the shell stays put, so walking it as `cd` scanned
+ * the wrong repository. The directory after it is unknown, in every shell.
+ */
+test('after a chdir the directory is unknown, in every shell', () => {
   const dir = tree();
-  assert.deepEqual(resolvedTo('cd clean; chdir ../dirty && git commit -q -m x', dir), {
-    dirs: [join(dir, 'dirty')],
-    unmodellable: [],
-  });
-  assert.ok(resolvedTo('chdir "$W" && git commit -q -m x', dir).unmodellable.length > 0);
+  for (const command of [
+    'chdir clean; git commit -q -m x',
+    'chdir clean\ngit commit -q -m x',
+    'chdir clean && git commit -q -m x',
+    'cd clean; chdir ../dirty && git commit -q -m x',
+    'chdir "$W" && git commit -q -m x',
+  ]) {
+    assert.ok(resolvedTo(command, dir).unmodellable.length > 0, command);
+  }
+  // An absolute cd that surely runs after it makes the directory known again.
+  assert.deepEqual(resolvedTo('chdir clean; cd /usr; git commit -q -m x', dir), { dirs: ['/usr'], unmodellable: [] });
 });
 
 test('gate: a key committed in a variable-named repository is refused', { skip: NEEDS_SCANNER }, async () => {

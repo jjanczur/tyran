@@ -46,20 +46,21 @@ on catalogue-like text (review measured 7.8-8.1 s on TypeScript-shaped text,
 and keyword-dense text overran at 9.5 MiB already), at 24 MiB it once overran. Past the ceiling or the deadline the gate still
 refuses, and the refusal names the knob.
 
-**secrets-gate and policy-gate: a `cd` that may not have run, and `CDPATH`.**
-Also true on main, in the literal form: `false && cd clean && git commit -m x;
-git commit -m y` scanned `clean` while the second commit ran where the shell
-still was, and `CDPATH=evil; cd clean && git commit` scanned `clean` while
-bash committed in `evil/clean`. A `cd` behind `&&` or `||`, in a pipe, a
+**secrets-gate and policy-gate: a `cd` that may not have run, `CDPATH`, and
+`chdir`.** Holes main has, in the literal form: `false && cd clean && git
+commit -m x; git commit -m y` scanned `clean` while the second commit ran where
+the shell still was, and `CDPATH=evil; cd clean && git commit` scanned `clean`
+while bash committed in `evil/clean`. A `cd` behind `&&` or `||`, in a pipe, a
 group or the background, or into a directory that does not exist, now moves
 the walk only for the rest of its own `&&` chain, and a git command after the
 chain ends is refused; a relative `cd` on a line that sets `CDPATH` is
-refused. Likewise `mv clean gone; cd clean; git commit`, its `chmod 000`
-variant and `mv clean gone; mkdir clean; cd clean && git commit`, which main
-scanned `clean` for: a `cd` after a command that may have changed the file
-system leaves the directory of what follows unknown. zsh's `chdir` is walked
-as `cd` (main ignored it). `cd "$W"` is still refused, as on main: write the
-literal path.
+refused; after `chdir` (zsh only; "command not found" in bash and sh) the
+directory is unknown. Two lines main passed are now refused for this: `git
+status && cd sub && ls; git add f.txt && git commit -m x` and `[ -d sub ] &&
+cd sub; git add f.txt && git commit -m x` (use `git -C sub` or separate
+calls).
+`cd "$W"` is still refused, as on main: write the literal path. The walk's
+known gaps are listed in docs/hooks.md.
 
 **The permissive profile: `boundaries.preset: permissive`.** For a repository
 where agents are meant to change anything. The policy gate and the write
@@ -78,9 +79,9 @@ config the validator accepts, and any other config is the default profile.
 The policy gate's path and credential refusals in the other profiles name
 it. Nothing changes for a repository that does not set it.
 
-**Both quote-aware walkers stop at a shell comment.** An apostrophe in a
-`#` comment no longer pairs with one in a later comment and hides the lines
-between them.
+**write-guard: the quote-aware split stops at a shell comment.** An
+apostrophe in a `#` comment no longer pairs with one in a later comment and
+hides the lines between them.
 
 ## 0.1.54 — 2026-11-22
 

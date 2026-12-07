@@ -909,22 +909,6 @@ export class ScanFailure extends Error {
   }
 }
 
-/** Programs that leave the file system as it is: nothing they do moves or replaces a directory. */
-const FILE_SYSTEM_READERS = new Set([
-  '', 'cd', 'chdir', 'pushd', 'popd', 'pwd', 'true', 'false', ':', 'test', '[', 'echo', 'printf',
-  'ls', 'cat', 'head', 'tail', 'wc', 'grep', 'rg',
-]);
-
-/** git subcommands that do not touch the work tree's directories. */
-const GIT_LEAVES_FILES = new Set(['status', 'add', 'commit', 'log', 'diff', 'show', 'fetch', 'push', 'rev-parse']);
-
-/** True when a segment's program cannot have moved, removed, re-created or locked a directory. */
-function leavesFilesAlone(program, tokens) {
-  const name = basename(program);
-  if (name === 'git') return GIT_LEAVES_FILES.has(tokens[1]);
-  return FILE_SYSTEM_READERS.has(name);
-}
-
 /** True when a separator run ends an `&&` chain: `;`, a newline, `||`, a pipe or a background `&`. */
 function endsChain(run) {
   const rest = run.replace(/[ \t]/g, '').replace(/&>>?|>>?&?|<&?|>\|/g, '');
@@ -1025,13 +1009,6 @@ export function planCommand(command, startDir) {
   let moveMayNotHaveRun = false;
   /** Set when such a chain has ended: the directory of what follows is not known. */
   let cwdUnknown = false;
-  /**
-   * Set once a command on this line that may change the file system has been
-   * passed (`mv`, `rm`, `mkdir`, `chmod`, a script, ...). The walk checks a
-   * `cd` target NOW, when the hook runs; a command before the `cd` may have
-   * moved, removed, re-created or locked it by the time the `cd` runs.
-   */
-  let filesMayHaveChanged = false;
   /** `CDPATH` named on the line decides where a relative `cd` lands. */
   const cdpathOnLine = /\bCDPATH\b/.test(String(command));
 
@@ -1108,18 +1085,18 @@ export function planCommand(command, startDir) {
     }
 
     // ---- directory movement ------------------------------------------------
-    // zsh's `chdir` is `cd` under another name.
-    const move = basename(program) === 'chdir' ? 'cd' : basename(program);
+    const move = basename(program);
     // Run in this shell, for certain: first in its statement, not in a pipe,
     // a group or the background.
     const surelyRuns = /^[;\n\r]*$/.test(before) && !forks(segments[n + 1]?.before ?? '');
-    const isMove = move === 'cd' || move === 'pushd' || move === 'popd';
-    if (isMove && !surelyRuns) moveMayNotHaveRun = true;
-    // A move into a directory an earlier command may have changed: what
-    // follows runs somewhere this walk cannot see, even inside the chain
-    // (`mv r gone; mkdir r; cd r && git commit` commits the repo above).
-    if (isMove && filesMayHaveChanged) cwdUnknown = true;
-    if (!isMove && !/[<>]&?$/.test(before) && !leavesFilesAlone(program, tokens)) filesMayHaveChanged = true;
+    if ((move === 'cd' || move === 'pushd' || move === 'popd') && !surelyRuns) moveMayNotHaveRun = true;
+    // `chdir` is `cd` in zsh and "command not found" in bash and sh, where
+    // the shell stays put. The gate cannot know which shell runs the line, so
+    // the directory of what follows is unknown in every one.
+    if (move === 'chdir') {
+      cwdUnknown = true;
+      continue;
+    }
     if (move === 'cd' || move === 'pushd') {
       // `-` has to be admitted here: filtering every token that starts with a
       // dash made the `cd -` branch below unreachable, so a guard that reads
@@ -1146,7 +1123,7 @@ export function planCommand(command, startDir) {
         if (move === 'pushd') stack.push(cur);
         cur = resolvePath(cur, arg);
         if (!isDirectory(cur)) moveMayNotHaveRun = true;
-        else if (surelyRuns && isAbsolute(arg) && !filesMayHaveChanged) cwdUnknown = false;
+        else if (surelyRuns && isAbsolute(arg)) cwdUnknown = false;
       }
       continue;
     }
@@ -1162,9 +1139,9 @@ export function planCommand(command, startDir) {
       unmodellable.push({
         what:
           'a `cd` earlier on this line may not have run (a failed command before it skips it, or its ' +
-          'directory does not exist yet), or a command before it on the line may have moved, removed ' +
-          'or replaced its directory, so this git command\'s directory is not known; name the ' +
-          'repository with `git -C <literal path>` instead, or run the commands in separate calls',
+          'directory does not exist yet), or a `chdir` (zsh only) moved the shell, so this git ' +
+          'command\'s directory is not known; name the repository with `git -C <literal path>` ' +
+          'instead, or run the commands in separate calls',
       });
     }
     const repoDir = (dashC, flagWords, gitDir, workTree) => {

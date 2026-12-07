@@ -478,6 +478,8 @@ export function boardSettings(doc) {
  */
 export function boundariesOf(doc) {
   const raw = isPlainObject(doc) && isPlainObject(doc.boundaries) ? doc.boundaries : {};
+  // The widest profile only from a config that validates: anything else is the default.
+  if (raw.preset === 'permissive' && !isPermissive(doc)) return Object.freeze({ ...BOUNDARIES_STRICT });
   const base = BOUNDARY_BY_PRESET[raw.preset] ?? BOUNDARIES_STRICT;
   const resolved = { ...base };
   for (const flag of BOUNDARY_FLAGS) {
@@ -496,9 +498,19 @@ export function boundariesOf(doc) {
  * push. The key lives in `.tyran/config.yaml`, class AUTO, so an agent may
  * set it as freely as a human: the operator's choice, made for repositories
  * where agents are meant to change anything (docs/configuration.md).
+ *
+ * Only from a config the validator ACCEPTS. A typo elsewhere in the file, a
+ * missing `profile:` or a flag beside the preset makes it the default
+ * profile, never the widest one: the profile that lifts every refusal must
+ * not be reached through a file nobody can read with certainty.
  */
 export function isPermissive(doc) {
-  return isPlainObject(doc) && isPlainObject(doc.boundaries) && doc.boundaries.preset === 'permissive';
+  return (
+    isPlainObject(doc) &&
+    isPlainObject(doc.boundaries) &&
+    doc.boundaries.preset === 'permissive' &&
+    validateConfig(doc).length === 0
+  );
 }
 
 /** Which flags are looser than strict — what a doctor finding and the board report. */

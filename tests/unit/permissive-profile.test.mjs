@@ -75,13 +75,45 @@ test('schema: permissive is a preset, every flag resolves loose, and a flag besi
   assert.deepEqual(validateConfig({ ...doc, boundaries: { preset: 'permissive' } }), []);
   assert.deepEqual(validateConfig({ ...doc, boundaries: { preset: 'permissive', prompts: 'ask' } }), []);
   assert.match(validateConfig({ ...doc, boundaries: { preset: 'permissive', credentials: 'refuse' } }).join('\n'), /no effect under preset: permissive/);
-  const b = boundariesOf({ boundaries: { preset: 'permissive' } });
+  const b = boundariesOf({ ...doc, boundaries: { preset: 'permissive' } });
   assert.deepEqual({ ...b }, { outside_repo: 'allow', credentials: 'allow', path_classes: 'allow', push: 'allow', kernel: 'allow', prompts: 'skip' });
-  assert.equal(boundariesOf({ boundaries: { preset: 'permissive', prompts: 'ask' } }).prompts, 'ask');
-  assert.equal(isPermissive({ boundaries: { preset: 'permissive' } }), true);
-  for (const other of [null, {}, { boundaries: { preset: 'open', kernel: 'allow' } }, { boundaries: { preset: 'Permissive' } }]) {
+  assert.equal(boundariesOf({ ...doc, boundaries: { preset: 'permissive', prompts: 'ask' } }).prompts, 'ask');
+  assert.equal(isPermissive({ ...doc, boundaries: { preset: 'permissive' } }), true);
+  for (const other of [null, {}, { ...doc, boundaries: { preset: 'open', kernel: 'allow' } }, { ...doc, boundaries: { preset: 'Permissive' } }]) {
     assert.equal(isPermissive(other), false, JSON.stringify(other));
   }
+});
+
+test('schema: a config the validator rejects never selects permissive — invalid means the default', () => {
+  const doc = { profile: 'balanced', autonomy: 'P1', tiers: { cheap: 'a', work: 'b', deep: 'c', top: 'd' } };
+  for (const invalid of [
+    { boundaries: { preset: 'permissive' } }, // no profile, no tiers
+    { ...doc, boundaries: { preset: 'permissive', credentials: 'refuse' } }, // a flag beside the preset
+    { ...doc, typo_key: 1, boundaries: { preset: 'permissive' } }, // anything wrong elsewhere
+  ]) {
+    assert.notDeepEqual(validateConfig(invalid), [], JSON.stringify(invalid));
+    assert.equal(isPermissive(invalid), false, JSON.stringify(invalid));
+    assert.deepEqual({ ...boundariesOf(invalid) }, { ...boundariesOf({}) }, JSON.stringify(invalid));
+  }
+});
+
+test('the auto-approval under permissive says what it really lifts, and what it keeps', async () => {
+  const { dir } = permissive();
+  const verdict = await policy(call('Write', { file_path: join(dir, 'hooks', 'x.mjs'), content: 'x' }, { agent: true }), dir);
+  assert.equal(verdict.decision, 'allow');
+  assert.match(verdict.reason, /preset: +permissive/);
+  assert.match(verdict.reason, /secrets gate/);
+  assert.match(verdict.reason, /settings\*\.json/);
+  // The ordinary `prompts: skip` text claims the gate's own paths stay protected — false here.
+  assert.doesNotMatch(verdict.reason, /kernel: allow/);
+});
+
+test('an invalid config with preset: permissive leaves both gates in the default profile', async () => {
+  const { dir } = repo(`${BASE}typo_key: 1\nboundaries:\n  preset: permissive\n`);
+  const hook = join(dir, 'hooks', 'scripts', 'policy-gate.mjs');
+  assert.equal((await policy(call('Write', { file_path: hook, content: 'x' }, { agent: true }), dir)).decision, 'deny');
+  const env = { CLAUDE_PROJECT_DIR: dir };
+  assert.equal((await writeGuard(call('Write', { file_path: join(dir, 'a.txt'), content: `a${ESC}b` }), env)).decision, 'deny');
 });
 
 // ------------------------------------------------------------- what it lifts
@@ -178,6 +210,10 @@ test('the default profile is unchanged, and its refusals name the key', async ()
   const read = await policy(call('Read', { file_path: join(dir, '.env') }, { agent: true }), dir);
   assert.equal(read.decision, 'deny');
   assert.match(read.reason, /preset: permissive/);
+  // Not the invitation the other refusals carry: right after "writing that
+  // exemption yourself is working around the gate" it contradicted it (review N-2).
+  assert.doesNotMatch(read.reason, /To let agents change anything/);
+  assert.match(read.reason, /not a way past this one read/);
   // `open` plus `kernel: allow` is NOT the permissive profile: outside bypass the floor stays.
   const open = repo(`${BASE}boundaries:\n  preset: open\n  kernel: allow\n`).dir;
   assert.equal((await policy(call('Write', { file_path: join(open, '.tyran', 'STOP'), content: '' }, { agent: true }), open)).decision, 'deny');

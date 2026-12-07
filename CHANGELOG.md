@@ -61,11 +61,18 @@ refused.
 where agents are meant to change anything. The policy gate and the write
 guard stand down entirely, for every tool, actor and permission mode: the
 hooks, the policy, `.claude/settings*.json`, `.tyran/STOP`, your own path
-rules, outside-repo writes, credential reads and the push class are all
-lifted, and raw control characters are no longer refused. The secrets gate
-does not read it: every commit and push is still scanned. The key is in the
-ordinary config, so an agent may set it; the policy gate's path and
-credential refusals in the other profiles name it. Nothing changes for a repository that does not set it.
+rules, outside-repo writes (other repositories' gates included), credential
+reads and the push class are all lifted, and raw control characters are no
+longer refused. **It also auto-approves every tool call**: the preset implies
+`prompts: skip`, so Claude Code's own permission prompt is gone in every mode
+unless `prompts: ask` is set beside it. The secrets gate does not read it:
+every commit and push is still scanned — per call, since an agent may now
+also edit `.claude/settings*.json` and switch hooks off, the secrets gate
+included (docs/configuration.md lists everything the profile lifts). The key
+is in the ordinary config, so an agent may set it; it counts only in a
+config the validator accepts, and any other config is the default profile.
+The policy gate's path and credential refusals in the other profiles name
+it. Nothing changes for a repository that does not set it.
 
 **Both quote-aware walkers stop at a shell comment.** An apostrophe in a
 `#` comment no longer pairs with one in a later comment and hides the lines

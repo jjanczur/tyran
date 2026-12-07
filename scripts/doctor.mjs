@@ -2053,8 +2053,9 @@ export function runStateChecks({
             'no longer refuses what they cover. ' +
             (isPermissive(configDoc)
               ? 'preset: permissive switches the policy gate AND the write guard off for every session, any ' +
-                'agent may set it, and agents may edit the hooks, the policy and .tyran/STOP. Only secret ' +
-                'scanning at commit and push stays'
+                'agent may set it, every tool call is auto-approved without a permission prompt, and agents ' +
+                'may edit the hooks, the policy, .claude/settings*.json and .tyran/STOP. Only secret ' +
+                'scanning at commit and push stays, for as long as .claude/settings*.json registers it'
               : relaxed.includes('kernel')
               ? 'kernel: allow means a session started with --permission-mode bypassPermissions may edit the ' +
                 'enforcement hooks, .tyran/policies, .claude/settings*.json and .tyran/STOP. Secret scanning at ' +

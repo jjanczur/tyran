@@ -1206,7 +1206,7 @@ export async function decide({ input, runner = runChild, startedAt = Date.now(),
           `${READ_REMEDY}\n` +
           'Declared limit: this rule is a denylist of path shapes and is therefore incomplete. ' +
           'It is not a claim that no secret can reach the context by another name.\n' +
-          PERMISSIVE_HINT,
+          CREDENTIAL_PERMISSIVE_NOTE,
       };
     }
     return PASS;
@@ -1333,6 +1333,17 @@ export const PERMISSIVE_HINT =
   'in .tyran/config.yaml (an ordinary edit, allowed to agents; docs/configuration.md, "The ' +
   'permissive profile"). It turns this gate and the write guard off; secret scanning at commit ' +
   'and push stays.';
+
+/**
+ * The credential-read refusal's version of `PERMISSIVE_HINT`. The plain hint
+ * would follow "writing that exemption yourself is working around the gate"
+ * with an invitation to do the wider thing, so here the key is named as what
+ * it is: a decision about the whole repository, not a route past one read.
+ */
+const CREDENTIAL_PERMISSIVE_NOTE =
+  'The permissive profile (`preset: permissive` under `boundaries:` in .tyran/config.yaml, ' +
+  'docs/configuration.md) lifts this rule too, with every other one; it is a decision about the ' +
+  'whole repository, made for the repository, not a way past this one read.';
 
 function describeTarget(raw, normalized) {
   if (normalized === null) {
@@ -2242,17 +2253,26 @@ export async function handle({ input, runner, startedAt, env }) {
     const verdict = await decide({ input, runner, startedAt, env });
     const isPass = verdict === PASS || (verdict !== null && typeof verdict === 'object' && verdict.decision === 'pass');
     if (!isPass) return verdict;
-    const boundaries = await loadBoundaries(repoRootOf(input, env ?? process.env));
+    const root = repoRootOf(input, env ?? process.env);
+    const boundaries = await loadBoundaries(root);
     if (boundaries.prompts !== 'skip') return verdict;
-    return {
-      decision: 'allow',
-      reason:
-        'tyran policy-gate: approved without asking. This repository sets `boundaries.prompts: skip` ' +
+    // ONE approval site (ADR-22 pins the count); only its sentence differs,
+    // because under permissive the ordinary one would claim protections that
+    // are lifted.
+    const reason = (await loadPermissive(root))
+      ? 'tyran policy-gate: approved without asking. This repository sets `boundaries.preset: ' +
+        'permissive` in .tyran/config.yaml: the policy gate and the write guard stand down, and every ' +
+        'tool call is auto-approved (`prompts: skip`, the preset default) — writes to the hooks, the ' +
+        'policy and `.claude/settings*.json` included.\n' +
+        'What this does NOT reach: the secrets gate does not read this key and still scans every ' +
+        'commit and push, for as long as `.claude/settings*.json` registers it — which this profile ' +
+        'lets an agent change.'
+      : 'tyran policy-gate: approved without asking. This repository sets `boundaries.prompts: skip` ' +
         'in .tyran/config.yaml, so a tool call no gate objects to is auto-approved.\n' +
         'What this does NOT reach: a refusal from any other gate still wins, so secret scanning at ' +
         'commit and push is unaffected, and so are the paths that protect the gates themselves ' +
-        'unless `boundaries.kernel: allow` is set and this session runs in bypassPermissions.',
-    };
+        'unless `boundaries.kernel: allow` is set and this session runs in bypassPermissions.';
+    return { decision: 'allow', reason };
   } catch (err) {
     if (err instanceof PolicyFailure) {
       return {

@@ -145,6 +145,25 @@ test('gate: the same allowlist still refuses a key outside that path, and names 
   }
 });
 
+/**
+ * Review of 522f420, S-5 (older than this branch): the payload kept ONE path
+ * per blob, the first in sort order. The same bytes under an allowlisted path
+ * and a normal one were scanned only under whichever sorted first, so with
+ * `__tests__/` first the copy in `src/` was published unscanned.
+ */
+test('gate: identical bytes under an allowlisted path and a normal one are scanned under both', { skip: NEEDS_SCANNER }, async () => {
+  const dir = repo(OR_TESTS);
+  const key = fakeSecret();
+  put(dir, '__tests__/k.pem', key); // sorts before src/
+  put(dir, 'src/k.pem', key);
+  git(dir, 'add', '-A');
+  for (const command of ['git commit -m x', 'git add src/k.pem && git commit -m x']) {
+    const verdict = await gate(command, dir);
+    assert.equal(verdict.decision, 'deny', `${command}\n${JSON.stringify(verdict)}`);
+    assert.match(verdict.reason, /src\/k\.pem/, command);
+  }
+});
+
 test('gate: an allowlist regex that matches the empty string does not silence a file outside it', { skip: NEEDS_SCANNER }, async () => {
   const dir = repo(MATCHES_EMPTY);
   put(dir, 'src/server.pem', fakeSecret());

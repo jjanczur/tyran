@@ -2275,10 +2275,20 @@ async function assertPayloadFits(repo, shas, { runner, budget, what, ceiling }) 
 }
 
 async function addBlobs(repo, entries, add, { runner, budget, ceiling }) {
-  const unique = new Map();
-  for (const e of entries) if (!unique.has(e.sha)) unique.set(e.sha, e.path);
-  if (unique.size === 0) return;
-  await assertPayloadFits(repo, [...unique.keys()], {
+  // EVERY path a blob is published under, not the first one. A path
+  // allowlist skips a file by its path (`scanTree`), so the same bytes under
+  // `__tests__/k.pem` and `src/k.pem` kept only the first in sort order and
+  // published the copy in `src/` unscanned (review of 522f420, S-5). Each
+  // object is still read once; it is sized and scanned once per path.
+  const pathsBySha = new Map();
+  for (const e of entries) {
+    const paths = pathsBySha.get(e.sha) ?? [];
+    if (!paths.includes(e.path)) paths.push(e.path);
+    pathsBySha.set(e.sha, paths);
+  }
+  if (pathsBySha.size === 0) return;
+  const shas = [...pathsBySha.keys()];
+  await assertPayloadFits(repo, shas.flatMap((sha) => pathsBySha.get(sha).map(() => sha)), {
     runner,
     budget,
     what: 'the objects this command would publish',
@@ -2288,16 +2298,16 @@ async function addBlobs(repo, entries, add, { runner, budget, ceiling }) {
     runner,
     timeoutMs: budget(CHILD_BUDGET_MS),
     binary: true,
-    input: [...unique.keys()].join('\n') + '\n',
+    input: shas.join('\n') + '\n',
     what: 'reading the objects this command would publish',
   });
-  const paths = [...unique.values()];
   const records = parseCatFileBatch(out);
-  assertComplete(records.length, unique.size, 'reading object contents');
+  assertComplete(records.length, shas.length, 'reading object contents');
   records.forEach((rec, i) => {
     // Trees and gitlinks carry a path too (a directory name, a submodule
     // name). Only a blob is file content.
-    if (rec.type === 'blob') add(paths[i] ?? rec.sha, rec.body);
+    if (rec.type !== 'blob') return;
+    for (const path of pathsBySha.get(shas[i])) add(path ?? rec.sha, rec.body);
   });
 }
 

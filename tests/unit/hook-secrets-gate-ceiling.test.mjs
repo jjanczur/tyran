@@ -134,6 +134,22 @@ test('buildPayload enforces the ceiling it is given, and the refusal names the k
   assert.ok(ok.bytes.length > 1.4 * MiB);
 });
 
+test('buildPayload sizes one object once per path it is published under, because it is scanned per path', async () => {
+  const dir = repo();
+  const body = catalogue(Math.round(0.6 * MiB));
+  writeFileSync(join(dir, 'a.json'), body);
+  writeFileSync(join(dir, 'b.json'), body);
+  git(dir, 'add', 'a.json', 'b.json');
+  const target = { ...planCommand('git commit -m x', dir).targets[0], dir };
+  const opts = (ceiling) => ({ runner: runChild, budget: makeBudget(Date.now()), ceiling });
+  await assert.rejects(
+    buildPayload(target, [], opts({ bytes: 1 * MiB, where: 'x' })),
+    (err) => err instanceof ScanFailure && /in 2 object\(s\)/.test(err.message),
+  );
+  const ok = await buildPayload(target, [], opts({ bytes: 2 * MiB, where: 'x' }));
+  assert.deepEqual(ok.chunks.map((c) => c.label).sort(), ['a.json', 'b.json']);
+});
+
 test('gate: a configured ceiling REFUSES past it, before any scan', async () => {
   const dir = repo(`${BASE_CONFIG}secrets:\n  max_payload_mib: 1\n`);
   writeFileSync(join(dir, 'big.json'), catalogue(Math.round(1.5 * MiB)));

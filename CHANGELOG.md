@@ -30,6 +30,13 @@ path), so two 3 MB catalogues were refused as 12 MB while the same commit in
 two commands passed. One chunk per path and content now; the staged and the
 on-disk version of one path are both scanned when they differ.
 
+**secrets-gate: the same bytes under two paths are scanned under both.**
+Older than this release: one object was kept under the first of its paths in
+sort order, so with a tracked `.gitleaks.toml` allowlisting `__tests__/`, a
+key copied to `__tests__/k.pem` and `src/k.pem` was scanned only as the
+allowlisted fixture and the copy in `src/` was committed unscanned. Every path
+is now scanned, and the object counts against the ceiling once per path.
+
 **secrets-gate: `secrets.max_payload_mib`.** The 10 MiB ceiling is the
 default; `.tyran/config.yaml` may set 1..20. The top is measured end to end
 (docs/hooks.md): at 20 MiB the slowest path used under half of the deadline,

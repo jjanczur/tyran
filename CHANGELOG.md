@@ -57,15 +57,30 @@ for the rest of its own `&&` chain, and a git command after the chain ends is
 refused; behind `||` the directory is unknown at once; a relative `cd` on a
 line that sets `CDPATH` is refused; after `chdir` (zsh only; "command not
 found" in bash and sh) the directory is unknown. Lines main passed are now
-refused in these classes (use `git -C <path>` or separate calls):
+refused in these classes; `git -C <path>` does not help, because no git
+command after an unknown directory is modelled, so run the git command as a
+separate call:
 - a `cd` that may not have run: after `&&` with a left side that can fail
   (`git status && cd sub && ls; git add f.txt && git commit -m x`), or after
   `||` (`true || cd sub && git commit -m x`);
 - `CDPATH` set on the line (`CDPATH=nowhere; cd sub && git commit -m x`);
-- any `chdir` (`chdir sub; git commit -m x`).
+- any `chdir` (`chdir sub; git commit -m x`);
+- a `cd` in a subshell, then a git command after it:
+  `(cd sub && npm test); git commit -m x` is refused although the commit lands
+  where the line started. This is a known false refusal, kept because undoing
+  the `cd` at the `)` needs a parser that knows which parentheses are inside
+  quotes. Forms that pass and commit where the line started: the two commands
+  as separate calls; `npm --prefix sub test; git commit -m x`; or
+  `cd sub && npm test; cd <absolute path of the start>; git commit -m x`.
 
-`cd "$W"` is still refused, as on main: write the literal path. The walk's
-known gaps are listed in docs/hooks.md.
+`cd "$W"` is still refused, as on main: write the literal path. A `cd` that
+is not the first word of its statement is not followed, as on main: behind `!`
+or a keyword (`if cd sub; then git commit -m x; fi`) or zsh's `noglob` the gate
+scans the directory the line was in. docs/hooks.md now says what the walk
+follows, and lists these with its other known gaps as examples, not a
+complete list. A new test pins the walk's verdict on 222 lines from three start
+directories, so a refusal on any of these lines cannot be removed without
+the test naming the line.
 
 **The permissive profile: `boundaries.preset: permissive`.** For a repository
 where agents are meant to change anything. The policy gate and the write

@@ -282,11 +282,18 @@ to `gitleaks stdin`, and the scanner reports how many it read; if that is not
 exactly the number sent, the gate refuses. A zero is only accepted when the
 gate itself computed that there is nothing to publish.
 
-Target determination is a **sibling** invariant, not the same one: the command
-line is walked segment by segment carrying a working directory and a `pushd`
-stack, and anything that could move the shell in a way that model cannot
-follow — `eval`, `source`, `. FILE`, `cd -`, a path needing expansion — is a
-refusal rather than an assumption.
+Target determination is a **sibling** invariant, not the same one, and a
+bounded one. The command line is walked segment by segment carrying a working
+directory and a `pushd` stack. The walk follows a `cd`, `pushd` or `popd` that
+is the first word of its statement (after `VAR=value` assignments and wrapper
+words such as `command`, `builtin`, `sudo` or `env`) and names one literal
+directory; how far depends on what joins it to the line, below. An absolute
+`cd` that surely ran makes the directory known again. Where the first word of
+a statement moves the shell in a way the walk does not model — `eval`,
+`source`, `. FILE`, `cd -`, a bare `cd`, a path needing expansion — the gate
+refuses rather than assumes. Outside that shape there is no guarantee: a move
+the walk does not recognise as one leaves the walk where it was, and the gate
+scans that directory. The known gaps below are examples, not a complete list.
 
 A `cd` that might not have run is not assumed to have run. Behind `&&`, in a
 subshell, a `{ … }` group, a pipe or the background, or into a directory that
@@ -302,8 +309,23 @@ sh, and the gate cannot tell which shell runs the line.
 
 `cd "$W"` is still refused, whatever set `W`: write the literal path.
 
-**Known gaps of the directory walk** — each passes, as on main:
+**Known gaps of the directory walk** — examples, not a complete list; each
+passes, as on main:
 
+- A `cd` that is not the first word of its statement is not followed: behind
+  `!` (`! cd x; git commit`), behind a keyword (`if cd x; then git commit;
+  fi`, `if true; then cd x; fi; git commit`), or behind zsh's `noglob` or
+  `nocorrect` (`noglob cd x; git commit`, which moves zsh). The walk stays
+  where it was and the gate scans that directory, while the commit lands in
+  `x`.
+- A `cd` behind a wrapper that runs a program (`env cd x`, `nice cd x`) is
+  followed, though it starts an external `cd` and the shell does not move.
+- A shell started on the line (`bash -c '…'`): the walk reads the text inside
+  the quotes as if this shell ran it. A `cd` there after a separator is
+  followed as if it moved this shell, so `bash -c 'true; cd x'; git commit`
+  scans `x` while the commit lands where the line was; a `cd` right after the
+  opening quote is not seen, so `bash -c 'cd x && git commit'` scans the
+  directory the line was in while the commit lands in `x`.
 - A directory moved, re-created or made unreadable earlier on the same line
   (`mv clean gone; cd clean; git commit`): the walk looks at it when the hook
   runs, not when the `cd` does.

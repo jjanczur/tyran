@@ -512,6 +512,11 @@ test('RED: the lines the review of 522f420 ran to a control character are refuse
     // Main passes this one; the same family: a `$'...'` octal that spells
     // a backslash, so the value is a notation again.
     ['D13', String.raw`printf $'\134033' > f`],
+    // Round two, S-2: the same on lines the split cannot read. Main passes
+    // all three and they write U+001B.
+    ['N53', String.raw`(printf $'\134033') > f`],
+    ['N54', String.raw`printf $'\134033' > f # c`],
+    ['N56', 'cat <<E >/dev/null\nE\n' + String.raw`printf $'\x5cx1b' > f`],
   ];
   for (const [id, command] of cases) {
     assert.equal(judge({ tool_name: 'Bash', tool_input: { command } }).decision, 'deny', `${id}: ${command}`);

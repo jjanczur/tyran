@@ -584,6 +584,9 @@ function plainStatements(command, statements) {
   return out;
 }
 
+/** Every `$'...'` in a text, wherever it is; group 1 is the body. */
+const ANSI_SPAN = /\$'((?:[^'\\]|\\[\s\S])*)'/g;
+
 /** The value the shell gives a `$'...'` body: the notations it expands, replaced by their characters. */
 function ansiValue(body) {
   return body.replace(
@@ -633,8 +636,11 @@ export function commandEscapes(command) {
   if (statements === null) {
     // The whole line, as before, and every `$'...'` value read once more,
     // which the whole-line reading alone does not do: `$'\134033'` hands
-    // printf the notation `\033`.
-    const values = (split ?? []).flatMap((st) => st.ansi).flatMap((body) => decodeShellEscapes(ansiValue(body)));
+    // printf the notation `\033`. The spans are found in the raw text, not
+    // in the split, which is null on exactly the lines it cannot read (a
+    // subshell, a comment, a here-doc); one inside other quotes is read too,
+    // which can only add a refusal.
+    const values = [...String(command).matchAll(ANSI_SPAN)].flatMap((m) => decodeShellEscapes(ansiValue(m[1])));
     return [...decodeShellEscapes(command), ...values];
   }
   const out = [];

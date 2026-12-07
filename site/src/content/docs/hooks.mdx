@@ -660,23 +660,48 @@ escape notation that decodes to a forbidden code point (`\U000E0041`, `\x1b`,
 `\u202e`, octal, `$'…'`, `printf`, `echo -e`) is refused. `\n` and `\t` are
 not, because they decode to LF and TAB, which the rule calls legal text.
 
-The decoding is applied where the expansion really happens, per statement of
-the command line (`commandEscapes`). Measured under `/bin/sh`, bash and zsh
-with `od -c`: `\1` becomes U+0001 inside `$'…'`, in a `printf` format or `%b`
-argument and in a `tr` operand, and nowhere else: not in double quotes, not in
-a here-doc, and not in `echo` unless a 0 leads (`\01`); zsh's `print` needs no
-0. So `$'…'` is decoded everywhere; `printf`, `echo`, `print` and `tr` are
-decoded on the arguments
-they receive, after quote removal (`printf 'a\\1b'` prints a backslash, and
-`printf %s` passes a notation through as text); a reader (`grep`, `egrep`,
-`fgrep`, `zgrep`, `rg`, `git grep`) is not decoded at all, because a pattern
-selects lines and is never printed — except `rg` with a separator option
-(`--field-match-separator` and its siblings), whose value is printed with
-escapes decoded, measured; `sed` keeps every rule except
-backslash-digit, which is a backreference in every sed. Any other program is
-decoded as a whole, as before, because it may be an interpreter that expands
-escapes itself. A line the split cannot read with confidence (an unbalanced
-quote, a here-doc, a command substitution) is decoded as a whole too.
+By default the whole command line is decoded, and anything in it that
+decodes to a forbidden code point is refused. Measured under `/bin/sh`, bash
+and zsh with `od -c`, that over-refuses one common case: `\1` becomes U+0001
+only inside `$'…'`, in a `printf` format or `%b` argument and in a `tr`
+operand — never in a `grep` pattern, where it is a backreference. So one
+narrow shape of line is read per statement instead (`commandEscapes`), and
+ONLY that shape; a false refusal costs a rephrasing, a false pass puts a
+control character in a file. A line is read per statement only when all of
+these hold:
+
+- the split is certain: no command or process substitution, here-doc,
+  comment, unbalanced quote, subshell, `{ … }` group, function body or brace
+  expansion;
+- no `$_`, which hands one statement's last argument to the next;
+- every statement starts with a bare program from a fixed list — the readers
+  `grep`, `egrep`, `fgrep`, `rg`, read-only `git` subcommands (`grep`, `diff`,
+  `log`, `show`, `status`, `ls-files`, `blame`), a plain `sed`, the expanders
+  `printf`, `echo`, `print`, `tr`, and `cat`, `head`, `tail`, `wc`, `sort`,
+  `uniq`, `cut`, `nl`, `ls`, `cd`, `pwd`, `true`, `false`, `test`, `[` —
+  behind nothing but a locale assignment (`LC_ALL=C`). So a shell, an
+  interpreter, `eval`, `xargs`, `read`, `alias`, a function, a wrapper
+  (`command`, `env`, `sudo`, …), an assignment, a `./grep` or `/usr/bin/grep`
+  puts the line back to whole-line decoding;
+- `git grep` has no `-O` / `--open-files-in-pager`, `rg` no `--pre` or
+  `--hostname-bin`, `sort` no `--compress-program`;
+- every `sed` script is given on the line (no `-f`) and holds only `s///`
+  with flags among `g p i I m M` and digits (never `e`, never `w`), and the
+  commands `p d P D n N h H g G x = q Q` and `{ }` — no `e`, `w`, `r`, `a`,
+  `i`, `c`, `y`; no option after an operand.
+
+In such a line: `$'…'` is decoded wherever it is, and its value decoded once
+more (`$'\\x1b'` hands printf the notation `\x1b`); a reader's arguments are
+not decoded — except `rg` with a separator option (`--field-match-separator`
+and its siblings), whose value is printed with escapes decoded, measured;
+`sed` keeps every rule except backslash-digit, a backreference in every sed;
+`printf` decodes only its format when the format is plainly the first word
+(a single literal, nothing before it, nothing glued to it) and holds only
+conversions that print their argument as it is (`%s`, `%d`, `%c`, …), and is
+decoded whole otherwise (`%b`, `%1$s`, `-v`, `--`, a redirection first);
+`echo`, `print` and `tr` decode the arguments they receive, after quote
+removal, with the octal rule each one has (`echo` needs a leading 0, zsh's
+`print` does not). Every other program on the list is decoded whole.
 
 <Limit title="A denylist over shell text" kind="floor">
 **It is a denylist, so it is a FLOOR and not a ceiling.**

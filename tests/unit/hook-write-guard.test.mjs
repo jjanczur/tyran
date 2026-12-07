@@ -30,6 +30,7 @@ import {
   judge,
   refusalFor,
   scanToolInput,
+  sedScriptIsPlain,
   shellStatements,
 } from '../../hooks/scripts/write-guard.mjs';
 import { PASS } from '../../hooks/scripts/hook-io.mjs';
@@ -462,6 +463,107 @@ test('an unbalanced quote or a here-doc falls back to decoding the whole line', 
   assert.equal(shellStatements("grep x <<-'EOF'\nit is\nEOF"), null);
   assert.equal(shellStatements('grep x f <(sort y)'), null);
   assert.notEqual(shellStatements('grep x <<< "here-string"'), null);
+  assert.equal(shellStatements('grep() { printf x; }'), null, 'a function body');
+  assert.equal(shellStatements('(cd x && grep y f)'), null, 'a subshell');
+  assert.equal(shellStatements('printf %{b,s} x'), null, 'a brace expansion');
+});
+
+/**
+ * Review of 522f420 (CHANGES-REQUESTED): every line below was refused by
+ * main, passed by the per-statement reading, and — run under bash, zsh or
+ * sh — wrote U+001B into a file. Each is a way for a reader's text, or a
+ * printf argument, to reach something that decodes it: a function or alias
+ * named like a reader, a reader that is really a symlink, `git grep -O`, GNU
+ * sed's `e`, `$_`, `read`, a pipe into a shell or xargs, a `$'...'` value
+ * that is a notation again, a printf format that is not plainly the first
+ * word. The narrow reading is now granted only to lines it can read with
+ * certainty; everything here is back to main's verdict.
+ */
+test('RED: the 25 lines the review of 522f420 ran to a control character are refused', () => {
+  const nl = '\n';
+  const cases = [
+    ['C02', String.raw`printf $'\\x1b' > f`],
+    ['C03', String.raw`python3 -c $'open("f","w").write("\\x1b")'`],
+    ['C04', String.raw`perl -e $'open F,">f"; print F "\\x1b"'`],
+    ['D01', String.raw`printf > f '\033'`],
+    ['D02', String.raw`printf 2>/dev/null '\033' > f`],
+    ['D03', String.raw`printf -vX '\033'; echo "$X" > f`],
+    ['D04', String.raw`printf %{b,s} '\033' > f`],
+    ['D05', 'printf "${X:-%}b" ' + String.raw`'\033' > f`],
+    ['C25', String.raw`fmt=%b; printf "$fmt" '\033' > f`],
+    ['C26', String.raw`printf %$'b' '\033' > f`],
+    ['D11', String.raw`printf $'%b' '\033' > f`],
+    ['C09', String.raw`printf '%1$b' '\033' > f`],
+    ['C05', String.raw`grep() { printf "$@"; }; grep '\033' > f`],
+    ['D09', 'grep() { printf "$@"; }' + nl + String.raw`grep '\033' > f`],
+    ['C07', String.raw`ln -s /usr/bin/printf ./grep; ./grep '\033' > f`],
+    ['D10', String.raw`ln -s /usr/bin/printf egrep && ./egrep '\033' > f`],
+    ['C10', 'alias grep=printf' + nl + String.raw`grep '\033' > f`],
+    ['C08', String.raw`git grep -O'printf "\033" > f; :' hello`],
+    ['C57', String.raw`git grep --open-files-in-pager='printf "\033" > f; :' hello`],
+    ['D06', String.raw`sed '1e printf "\033" > f' a.txt`],
+    ['D07', String.raw`sed 's/.*/printf "\033" > f/e' a.txt`],
+    ['C06', String.raw`grep -s x '\033'; printf "$_" > f`],
+    ['C55', String.raw`printf '%s' '\033' >/dev/null; printf "$_" > f`],
+    ['C21', String.raw`printf '%s\n' 'printf "\033"' | sh > f`],
+    ['C22', String.raw`printf '%s' '\033' | { read -r x; printf "$x" > f; }`],
+    ['C56', String.raw`printf '%s' '\033' > t; read -r x < t; printf "$x" > f`],
+    ['C24', String.raw`echo '\\033' | xargs printf > f`],
+    // Not a reproducer from the review, the same family: a `$'...'` octal
+    // that spells a backslash, so the value is a notation again.
+    ['D13', String.raw`printf $'\134033' > f`],
+  ];
+  for (const [id, command] of cases) {
+    assert.equal(judge({ tool_name: 'Bash', tool_input: { command } }).decision, 'deny', `${id}: ${command}`);
+  }
+});
+
+test('RED: what makes a line too wide for the narrow reading falls back to main', () => {
+  const cases = [
+    String.raw`grep -c x f; hash -p /usr/bin/printf grep; grep '\033' > f`,
+    String.raw`PATH=.:$PATH grep '\033' f`,
+    String.raw`command grep '\033' f`,
+    String.raw`rg --pre=sh x '\1'`,
+    String.raw`grep -rn '\1' . | sort --compress-program=sh`,
+    String.raw`git -c core.pager=sh log | grep '\1'`,
+    String.raw`sed 's/a/\1/w out' f`,
+    String.raw`sed 's/x/y/ ; s/a/b/e' -e 's/\1//' f`,
+    String.raw`sed -f s.sed f '\1'`,
+    // `p` names a file holding a script here, not the script `p`.
+    String.raw`sed -f p '\1'`,
+    String.raw`sed -e p -f more.sed '\1'`,
+    String.raw`zgrep '\033' f.gz`,
+  ];
+  for (const command of cases) {
+    assert.equal(judge({ tool_name: 'Bash', tool_input: { command } }).decision, 'deny', command);
+  }
+});
+
+test('GREEN: the narrow forms still pass — a plain reader, a plain sed, a plain printf', () => {
+  const fine = [
+    String.raw`cd /tmp && grep -nE '(a)\1' f | head -5`,
+    String.raw`git log --oneline | grep -E '(a)\1'`,
+    String.raw`grep -rn '\1' . | sort | uniq -c`,
+    String.raw`sed -n '/x/{s/\(a\)/\1/;p}' f`,
+    String.raw`sed -e 's/\(a\)/\1/' -e p f`,
+    String.raw`sed -n 's/^\(.*\)$/\1/p' f`,
+    String.raw`sed -i 's/\(a\)\1/\1/' file`,
+    String.raw`printf '%s %d\n' '\033' 3 > notation.txt`,
+  ];
+  for (const command of fine) {
+    assert.equal(judge({ tool_name: 'Bash', tool_input: { command } }), PASS, command);
+  }
+});
+
+test('a sed script is plain only when every command in it is known not to run or reach a file', () => {
+  for (const script of [String.raw`s/\(a\)/\1/g`, '$!N;s/x/ /', '/a/,/b/{s/x/y/;p}', '1,+3d', '0~2p', 'q5', String.raw`s|a/b|\1|I`]) {
+    assert.equal(sedScriptIsPlain(script), true, script);
+  }
+  // `e` alone runs the pattern space as a command (GNU); `s/[/]/p` leaves a
+  // bracket open, so GNU and BSD would end the regex in different places.
+  for (const script of ['1e date', 'e', '$e;p', 's/a/b/e', 's/a/b/w f', 'w f', 'r f', 'a text', 'y/ab/cd/', 's/[/]/p', 'l', 's/a/b', '/a/ s/b/c/ ; x x']) {
+    assert.equal(sedScriptIsPlain(script), false, script);
+  }
 });
 
 test('the refusal does not advertise another tool, and says the rule is not tool-specific', () => {

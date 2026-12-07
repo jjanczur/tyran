@@ -12,8 +12,17 @@ zsh's `print` and in a `tr` operand. The command is now read per statement,
 with quoting honoured: readers (`grep` family, `rg` without a separator
 option, `git grep`) are not decoded, `sed` loses only backslash-digit (a
 backreference), `printf`/`echo`/`print`/`tr` are decoded on the arguments they
-receive, and any other program, or a line with a here-doc, an unbalanced
-quote or a command substitution, is decoded whole as before.
+receive. Only one narrow shape of line is read that way: every statement
+starts with a bare program from a fixed list (readers, read-only `git`, a sed
+whose script only substitutes and prints, the four expanders, a few plain
+filters), with no `$_`, substitution, here-doc, comment, subshell, group,
+function or brace expansion; `printf` decodes only its format when the format
+is plainly the first word and prints its arguments as they are; `$'...'` is
+decoded, and its value decoded again. Any other line is decoded whole, as
+before — after review found 25 lines (a function or alias named `grep`, a
+`./grep` symlink, `git grep -O`, sed's `e`, `$_`, `read`, a pipe into `sh` or
+`xargs`, a printf format behind a redirection or a brace) that the first
+version passed and that wrote U+001B into a file.
 
 **secrets-gate: a file is counted once per commit.** `git add a b && git
 commit` counted each modified file twice (working-tree diff plus the added

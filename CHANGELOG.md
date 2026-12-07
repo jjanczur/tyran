@@ -39,8 +39,9 @@ is now scanned, and the object counts against the ceiling once per path.
 
 **secrets-gate: `secrets.max_payload_mib`.** The 10 MiB ceiling is the
 default; `.tyran/config.yaml` may set 1..20. The top is measured end to end
-(docs/hooks.md): at 20 MiB the slowest path used under half of the deadline,
-at 24 MiB it once overran. Past the ceiling or the deadline the gate still
+(docs/hooks.md): at 20 MiB the slowest path used under half of the deadline
+on catalogue-like text (review measured 7.8-8.1 s on TypeScript-shaped text,
+and keyword-dense text overran at 9.5 MiB already), at 24 MiB it once overran. Past the ceiling or the deadline the gate still
 refuses, and the refusal names the knob.
 
 **secrets-gate and policy-gate: `W=/path; cd "$W" && git ...`.** One narrow

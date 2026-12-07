@@ -551,7 +551,11 @@ fingerprint in a **tracked** `.gitleaksignore`, or agree a **tracked**
 
   The gate may spend about 13.8 s (`DEADLINE_MS` 15 s less its margin). At
   32 MiB the slowest path overran it on every run and at 24 MiB once; at
-  20 MiB it used under half. So 20, with the deadline and the 30 s
+  20 MiB it used under half. An independent review on the same machine
+  measured 7.8-8.1 s at 19.5 MiB of TypeScript-shaped text, and text dense
+  with secret-like keywords ran past the deadline at 9.5 MiB already (main's
+  default) — "under half" holds for catalogue-like text, not for every
+  payload. So 20, with the deadline and the 30 s
   registration unchanged. A slower machine than this one meets the deadline
   sooner, and the deadline refuses: raising the knob can cost a refusal,
   never a partial scan.

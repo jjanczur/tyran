@@ -69,6 +69,8 @@ import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve as resolvePath, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { SECRETS_MAX_PAYLOAD_MIB, secretsSettings } from '../../scripts/schema.mjs';
+import { parse as parseYaml } from '../../scripts/yaml-lite.mjs';
 import { PASS, field, main, runGate } from './hook-io.mjs';
 
 /** This gate's own budget, half the `timeout` its hooks.json entry declares. */
@@ -101,6 +103,11 @@ export const GIT_BUDGET_MS = 2000;
  * Past it the gate REFUSES rather than scanning a prefix: a partial scan that
  * reports nothing is indistinguishable from a clean one, which is the defect
  * this whole file exists to remove.
+ *
+ * This is the DEFAULT. A repository may raise it to 20 MiB with
+ * `secrets.max_payload_mib` in `.tyran/config.yaml` (`payloadCeiling`); the
+ * top is what the deadline above can really scan, measured end to end, and
+ * the resolver lives in `scripts/schema.mjs` (`secretsSettings`).
  */
 export const MAX_PAYLOAD_BYTES = 10 * 1024 * 1024;
 
@@ -108,7 +115,7 @@ export const MAX_PAYLOAD_BYTES = 10 * 1024 * 1024;
 export const MAX_COMMAND_BYTES = 128 * 1024;
 
 /** Output kept from a child. Diagnostics only; never part of a refusal. */
-const MAX_CHILD_OUTPUT_BYTES = MAX_PAYLOAD_BYTES + 1024 * 1024;
+const MAX_CHILD_OUTPUT_BYTES = SECRETS_MAX_PAYLOAD_MIB * 1024 * 1024 + 1024 * 1024;
 
 /** Findings named individually in a refusal before we stop repeating. */
 const MAX_FINDINGS_SHOWN = 10;
@@ -2032,8 +2039,39 @@ function newlineCount(buffer) {
   return n;
 }
 
+const CEILING_KNOB = `\`secrets.max_payload_mib\` in .tyran/config.yaml, at most ${SECRETS_MAX_PAYLOAD_MIB}`;
+
+/** The size ceiling when the repository sets none, and how a refusal names it. */
+const DEFAULT_CEILING = Object.freeze({
+  bytes: MAX_PAYLOAD_BYTES,
+  where: `the default; a human or an agent can raise it with ${CEILING_KNOB}`,
+});
+
+/**
+ * The size ceiling for a commit or push in `repo`, from that repository's own
+ * `.tyran/config.yaml` (the repository the command writes to, not the
+ * session's directory). Anything that cannot be read — no file, a file past
+ * 64 KiB, YAML the parser rejects, a value the schema rejects — is the
+ * default: the knob only ever moves the ceiling where a human can read it.
+ */
+export async function payloadCeiling(repo) {
+  let doc = null;
+  try {
+    const path = join(repo, '.tyran', 'config.yaml');
+    if ((await stat(path)).size <= 64 * 1024) doc = parseYaml(await readFile(path, 'utf8'));
+  } catch {
+    doc = null;
+  }
+  const settings = secretsSettings(doc);
+  if (!settings.fromConfig) return DEFAULT_CEILING;
+  return Object.freeze({
+    bytes: settings.maxPayloadBytes,
+    where: `${settings.maxPayloadMib} MiB from ${CEILING_KNOB}`,
+  });
+}
+
 /** Read a file for scanning, size-checked first (`docs/hooks.md`). */
-async function readFileBounded(path) {
+async function readFileBounded(path, ceiling) {
   let info;
   try {
     info = await stat(path);
@@ -2045,9 +2083,9 @@ async function readFileBounded(path) {
     );
   }
   if (!info.isFile()) return Buffer.alloc(0);
-  if (info.size > MAX_PAYLOAD_BYTES) {
+  if (info.size > ceiling.bytes) {
     throw new ScanFailure(
-      `${JSON.stringify(shortPath(path))} is ${info.size} bytes, past what this gate can scan`,
+      `${JSON.stringify(shortPath(path))} is ${info.size} bytes, past the ${ceiling.bytes} this gate scans (${ceiling.where})`,
       'the gate refuses rather than skipping a file it cannot read whole',
     );
   }
@@ -2077,7 +2115,7 @@ async function readFileBounded(path) {
  * never completes. That is the failure mode `DLUG-E3.md` calls the only way
  * this gate realistically dies: it blocks the first push and gets uninstalled.
  */
-async function assertPayloadFits(repo, shas, { runner, budget, what }) {
+async function assertPayloadFits(repo, shas, { runner, budget, what, ceiling }) {
   const sized = await git(['-C', repo, 'cat-file', '--batch-check'], {
     runner,
     timeoutMs: budget(GIT_BUDGET_MS),
@@ -2101,9 +2139,9 @@ async function assertPayloadFits(repo, shas, { runner, budget, what }) {
     }
     total += size;
   }
-  if (total > MAX_PAYLOAD_BYTES) {
+  if (total > ceiling.bytes) {
     throw new ScanFailure(
-      `this would publish ${total} bytes in ${lines.length} object(s), past the ${MAX_PAYLOAD_BYTES} this gate can scan inside its budget`,
+      `this would publish ${total} bytes in ${lines.length} object(s), past the ${ceiling.bytes} this gate can scan inside its budget (${ceiling.where})`,
       'commit or push in smaller steps. For a push that means naming a NARROWER refspec — ' +
         '`git push <remote> <older-commit>:refs/heads/<branch>` publishes only up to that commit — ' +
         'and repeating until the branch is up to date. The gate refuses rather than scanning a ' +
@@ -2119,7 +2157,7 @@ async function assertPayloadFits(repo, shas, { runner, budget, what }) {
   }
 }
 
-async function addBlobs(repo, entries, add, { runner, budget }) {
+async function addBlobs(repo, entries, add, { runner, budget, ceiling }) {
   const unique = new Map();
   for (const e of entries) if (!unique.has(e.sha)) unique.set(e.sha, e.path);
   if (unique.size === 0) return;
@@ -2127,6 +2165,7 @@ async function addBlobs(repo, entries, add, { runner, budget }) {
     runner,
     budget,
     what: 'the objects this command would publish',
+    ceiling,
   });
   const out = await git(['-C', repo, 'cat-file', '--batch'], {
     runner,
@@ -2231,7 +2270,7 @@ async function assertNoSameCommandWrites(target, { runner, budget }) {
  * here rather than merely patched: `*.pem binary` cannot hide a payload the
  * gate reads as an object.
  */
-export async function buildPayload(target, extraFiles, { runner, budget }) {
+export async function buildPayload(target, extraFiles, { runner, budget, ceiling = DEFAULT_CEILING }) {
   const chunks = [];
   // One path with one content is scanned and counted ONCE. The sources below
   // overlap: a modified file that `git add` names is both a working-tree diff
@@ -2340,26 +2379,26 @@ export async function buildPayload(target, extraFiles, { runner, budget }) {
           runner, timeoutMs: budget(GIT_BUDGET_MS), what: 'listing untracked files under a directory `git add` names',
         });
         for (const p of String(listed).split('\0').filter((x) => x !== '')) {
-          add(repoLabel(target.dir, join(target.dir, p)), await readFileBounded(join(target.dir, p)));
+          add(repoLabel(target.dir, join(target.dir, p)), await readFileBounded(join(target.dir, p), ceiling));
         }
         continue;
       }
-      add(repoLabel(target.dir, abs), await readFileBounded(abs));
+      add(repoLabel(target.dir, abs), await readFileBounded(abs, ceiling));
     }
     if (target.includeUntracked) {
       const listed = await git(['-C', target.dir, 'ls-files', '-z', '--others', '--exclude-standard'], {
         runner, timeoutMs: budget(GIT_BUDGET_MS), what: 'listing untracked files',
       });
       for (const path of String(listed).split('\0').filter((p) => p !== '')) {
-        add(path, await readFileBounded(join(target.dir, path)));
+        add(path, await readFileBounded(join(target.dir, path), ceiling));
       }
     }
     // `git diff --raw` reports an all-zero sha for a working-tree file, whose
     // content therefore comes from disk rather than from the object store.
     for (const entry of wanted.filter((e) => /^0+$/.test(e.sha))) {
-      add(entry.path, await readFileBounded(join(target.dir, entry.path)));
+      add(entry.path, await readFileBounded(join(target.dir, entry.path), ceiling));
     }
-    await addBlobs(target.dir, wanted.filter((e) => !/^0+$/.test(e.sha)), add, { runner, budget });
+    await addBlobs(target.dir, wanted.filter((e) => !/^0+$/.test(e.sha)), add, { runner, budget, ceiling });
   }
 
   // A push that only deletes remote refs sends no objects (`isDeletionOnly`),
@@ -2386,19 +2425,19 @@ export async function buildPayload(target, extraFiles, { runner, budget }) {
         objects.push({ sha: line.slice(0, space), path: line.slice(space + 1) });
       }
     }
-    await addBlobs(target.dir, objects, add, { runner, budget });
+    await addBlobs(target.dir, objects, add, { runner, budget, ceiling });
   }
 
   for (const file of extraFiles) {
     // Uploaded from disk and possibly in no commit at all, so no amount of
     // scanning git objects would ever see it.
-    add(file.shown, await readFileBounded(file.path));
+    add(file.shown, await readFileBounded(file.path, ceiling));
   }
 
   const { bytes, map } = assemble(chunks);
-  if (bytes.length > MAX_PAYLOAD_BYTES) {
+  if (bytes.length > ceiling.bytes) {
     throw new ScanFailure(
-      `this would publish ${bytes.length} bytes, past the ${MAX_PAYLOAD_BYTES} this gate can scan inside its budget`,
+      `this would publish ${bytes.length} bytes, past the ${ceiling.bytes} this gate can scan inside its budget (${ceiling.where})`,
       'commit or push in smaller steps. The gate refuses rather than scanning a prefix: a partial ' +
         'scan that reports nothing looks exactly like a clean one.',
     );
@@ -3043,7 +3082,8 @@ export async function decide({ input, cwd, runner = runChild, startedAt = Date.n
           ? { found: [], args: [] }
           : await suppression(resolved.dir, { runner, timeoutMs: budget(GIT_BUDGET_MS) });
       suppressed.push(...supp.found);
-      const payload = await buildPayload(resolved, index === 0 ? plan.extraFiles : [], { runner, budget });
+      const ceiling = resolved === null ? DEFAULT_CEILING : await payloadCeiling(resolved.dir);
+      const payload = await buildPayload(resolved, index === 0 ? plan.extraFiles : [], { runner, budget, ceiling });
       totalBytes += payload.bytes.length;
       // With a TRACKED config, every chunk that can be a file in a tree is
       // scanned under its own path, so the config's path allowlists apply

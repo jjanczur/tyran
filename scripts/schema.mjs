@@ -108,7 +108,7 @@ export function validateConfig(doc) {
   const errors = [];
   if (!isPlainObject(doc)) return ['config must be a mapping'];
 
-  const known = ['profile', 'autonomy', 'tiers', 'validation', 'shared_zones', 'budget', 'main_writable_paths', 'boundaries', 'limits', 'unattended', 'pricing', 'spend', 'board'];
+  const known = ['profile', 'autonomy', 'tiers', 'validation', 'shared_zones', 'budget', 'main_writable_paths', 'boundaries', 'limits', 'unattended', 'pricing', 'spend', 'board', 'secrets'];
   for (const key of Object.keys(doc)) {
     if (!known.includes(key)) errors.push(`${key}: unknown top-level key`);
   }
@@ -368,6 +368,22 @@ export function validateConfig(doc) {
     }
   }
 
+  // The secrets gate's size ceiling. See `secretsSettings` for why 20 is the top.
+  if ('secrets' in doc) {
+    if (!isPlainObject(doc.secrets)) errors.push('secrets: must be a mapping');
+    else {
+      if ('max_payload_mib' in doc.secrets) {
+        checkProvenanced(doc.secrets.max_payload_mib, 'secrets.max_payload_mib', errors, {
+          valueCheck: isPayloadMib,
+          valueHint: `must be an integer in [1, ${SECRETS_MAX_PAYLOAD_MIB}] (MiB; the gate's deadline cannot scan more)`,
+        });
+      }
+      for (const key of Object.keys(doc.secrets)) {
+        if (key !== 'max_payload_mib') errors.push(`secrets.${key}: unknown key`);
+      }
+    }
+  }
+
   return errors;
 }
 
@@ -384,6 +400,40 @@ export function validateConfig(doc) {
  * them. Defaulting off would preserve exactly that.
  */
 export const BOARD_DEFAULTS = Object.freeze({ autostart: true, port: 4173, write: true, open: false });
+
+/**
+ * `secrets.max_payload_mib` — how much one commit or push the secrets gate
+ * will scan before it refuses for size. Default 10, accepted 1..20.
+ *
+ * The UPPER bound is what the gate's deadline can really scan, measured end
+ * to end through `handle()` on realistic JSON/TS text (see docs/hooks.md,
+ * "Costs that are deliberate"): at 20 MiB the slowest path, a path scan whose
+ * accounting fails and is redone over stdin, took 5.8-6.6 s of the ~13.8 s
+ * the gate may spend; at 24 MiB the same path once took 14.4 s. A larger
+ * value would not scan more, it would time out, and a timeout refuses.
+ *
+ * Raising it does not weaken the gate: everything is still scanned, and a
+ * payload past the ceiling, or a scan past the deadline, still REFUSES. So it
+ * is an ordinary AUTO-class config value, not a boundary.
+ *
+ * Same doctrine as `limitsOf`: an absent block, or a value the validator
+ * rejects, is the DEFAULT. A ceiling of 64 is not clamped to 20 on the gate's
+ * own initiative; it is a value nobody can read, and the gate keeps 10 and
+ * says where the knob is.
+ */
+export const SECRETS_DEFAULTS = Object.freeze({ max_payload_mib: 10 });
+export const SECRETS_MAX_PAYLOAD_MIB = 20;
+
+const isPayloadMib = (v) => Number.isInteger(v) && v >= 1 && v <= SECRETS_MAX_PAYLOAD_MIB;
+
+/** The secrets gate's settings with defaults applied, and whether the value came from the config. */
+export function secretsSettings(doc) {
+  const node = isPlainObject(doc) && isPlainObject(doc.secrets) ? doc.secrets.max_payload_mib : undefined;
+  const value = isPlainObject(node) && 'value' in node ? node.value : node;
+  const fromConfig = isPayloadMib(value);
+  const mib = fromConfig ? value : SECRETS_DEFAULTS.max_payload_mib;
+  return Object.freeze({ maxPayloadMib: mib, maxPayloadBytes: mib * 1024 * 1024, fromConfig });
+}
 
 export function boardSettings(doc) {
   const board = isPlainObject(doc) && isPlainObject(doc.board) ? doc.board : {};

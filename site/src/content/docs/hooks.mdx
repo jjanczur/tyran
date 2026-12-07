@@ -574,6 +574,27 @@ fingerprint in a **tracked** `.gitleaksignore`, or agree a **tracked**
   therefore has no smaller step: measured on a real project, one ordinary
   commit of screenshots carried 43,816,053 bytes. For that case the gate has no
   way forward to offer and says so.
+
+  **The ceiling is configurable up to 20 MiB** (`secrets.max_payload_mib` in
+  `.tyran/config.yaml`, read from the repository the command writes to; the
+  default stays 10 MiB). The top is a measurement, not a preference: end to
+  end through `handle()` on this machine (Apple M5 Pro, 15 cores, load
+  average 17-38 from other work), realistic JSON catalogues and TypeScript in
+  3 MiB files, three runs each, milliseconds:
+
+  | payload | commit, stdin | push, stdin | path scan (tracked `.gitleaks.toml`) | path scan whose accounting fails, redone over stdin |
+  |---|---|---|---|---|
+  | 10 MiB | 2439-3259 | 2432-2851 | 1114-1134 | 3648-4128 |
+  | 20 MiB | 5168-5824 | 4976-5431 | 1267-1288 | 5794-6612 |
+  | 24 MiB | 6410-7050 | 6984-8239 | | 7227-14448 |
+  | 32 MiB | 8535-9243 | 7830-8526 | 1553-1609 | 15227-21857 |
+
+  The gate may spend about 13.8 s (`DEADLINE_MS` 15 s less its margin). At
+  32 MiB the slowest path overran it on every run and at 24 MiB once; at
+  20 MiB it used under half. So 20, with the deadline and the 30 s
+  registration unchanged. A slower machine than this one meets the deadline
+  sooner, and the deadline refuses: raising the knob can cost a refusal,
+  never a partial scan.
 - **A scan that overruns refuses and does not read its partial report.**
 - **Every child runs in its own process group** and the group is killed on
   overrun. The earlier version killed only the direct child, and a surviving

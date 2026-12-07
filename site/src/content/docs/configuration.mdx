@@ -93,6 +93,13 @@ board:                     # OPTIONAL, and the one block that defaults ON.
                            # autonomy policy. false serves the page read-only
   open: false              # true also launches a browser EVERY session
 
+secrets:                   # OPTIONAL. The secrets gate's size ceiling for ONE
+  max_payload_mib: 10      # commit or push, in MiB. Default 10, at most 20:
+                           # what its deadline can really scan, measured end
+                           # to end (docs/hooks.md, "Costs that are
+                           # deliberate"). Past it, or past the deadline, the
+                           # gate still REFUSES; it never scans a prefix.
+
 pricing:                   # OPTIONAL. The spend ledger (see the Spend page).
   rate_card: 'list-2026-08'  # free label; it travels with every amount
   models:                    # dollars per MILLION tokens; all four required

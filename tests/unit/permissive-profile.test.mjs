@@ -111,7 +111,10 @@ test('the auto-approval under permissive says what it really lifts, and what it 
 test('an invalid config with preset: permissive leaves both gates in the default profile', async () => {
   const { dir } = repo(`${BASE}typo_key: 1\nboundaries:\n  preset: permissive\n`);
   const hook = join(dir, 'hooks', 'scripts', 'policy-gate.mjs');
-  assert.equal((await policy(call('Write', { file_path: hook, content: 'x' }, { agent: true }), dir)).decision, 'deny');
+  const refused = await policy(call('Write', { file_path: hook, content: 'x' }, { agent: true }), dir);
+  assert.equal(refused.decision, 'deny');
+  // ... and says why the key it asks for is not in force.
+  assert.match(refused.reason, /sets `preset: permissive`, but the config does not validate.*typo_key: unknown top-level key/s);
   const env = { CLAUDE_PROJECT_DIR: dir };
   assert.equal((await writeGuard(call('Write', { file_path: join(dir, 'a.txt'), content: `a${ESC}b` }), env)).decision, 'deny');
 });

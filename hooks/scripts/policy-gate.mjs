@@ -89,6 +89,7 @@ import {
   isPermissive,
   globMatches,
   normalizePath,
+  validateConfig,
   validatePolicy,
 } from '../../scripts/schema.mjs';
 import { parse } from '../../scripts/yaml-lite.mjs';
@@ -2252,8 +2253,8 @@ export async function handle({ input, runner, startedAt, env }) {
   try {
     const verdict = await decide({ input, runner, startedAt, env });
     const isPass = verdict === PASS || (verdict !== null && typeof verdict === 'object' && verdict.decision === 'pass');
-    if (!isPass) return verdict;
     const root = repoRootOf(input, env ?? process.env);
+    if (!isPass) return withIgnoredPermissive(verdict, await loadBoundaryDoc(root));
     const boundaries = await loadBoundaries(root);
     if (boundaries.prompts !== 'skip') return verdict;
     // ONE approval site (ADR-22 pins the count); only its sentence differs,
@@ -2290,6 +2291,27 @@ export async function handle({ input, runner, startedAt, env }) {
     // the error class, which is the correct ending.
     throw err;
   }
+}
+
+/**
+ * A refusal in a repository that asks for `preset: permissive` in a config
+ * the validator rejects says so: the default profile applies (`isPermissive`),
+ * and without this line an agent following the refusal's own hint would set
+ * the key again and again.
+ */
+function withIgnoredPermissive(verdict, doc) {
+  if (verdict?.decision !== 'deny' || typeof verdict.reason !== 'string') return verdict;
+  // A VALID permissive config never reaches here: `decide` passes everything
+  // under it. So a refusal beside the key means the validator rejected it.
+  if (doc?.boundaries?.preset !== 'permissive') return verdict;
+  const errors = validateConfig(doc);
+  return {
+    ...verdict,
+    reason:
+      `${verdict.reason}\n` +
+      'Note: .tyran/config.yaml sets `preset: permissive`, but the config does not validate, so ' +
+      `the default profile applies: ${errors.slice(0, 3).join('; ')}${errors.length > 3 ? '; ...' : ''}.`,
+  };
 }
 
 /** See journal.mjs — both sides canonicalized, or a symlinked path no-ops. */

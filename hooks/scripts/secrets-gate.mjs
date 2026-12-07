@@ -1090,6 +1090,10 @@ export function planCommand(command, startDir) {
     // a group or the background.
     const surelyRuns = /^[;\n\r]*$/.test(before) && !forks(segments[n + 1]?.before ?? '');
     if ((move === 'cd' || move === 'pushd' || move === 'popd') && !surelyRuns) moveMayNotHaveRun = true;
+    // Behind `||` the move runs only if what came before FAILED, and
+    // `a || cd x && git commit` groups as `(a || cd x) && git commit`: the
+    // git runs either way, so even the rest of the chain is somewhere unknown.
+    if ((move === 'cd' || move === 'pushd' || move === 'popd') && before.includes('||')) cwdUnknown = true;
     // `chdir` is `cd` in zsh and "command not found" in bash and sh, where
     // the shell stays put. The gate cannot know which shell runs the line, so
     // the directory of what follows is unknown in every one.

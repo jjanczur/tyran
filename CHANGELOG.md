@@ -48,17 +48,22 @@ refuses, and the refusal names the knob.
 
 **secrets-gate and policy-gate: a `cd` that may not have run, `CDPATH`, and
 `chdir`.** Holes main has, in the literal form: `false && cd clean && git
-commit -m x; git commit -m y` scanned `clean` while the second commit ran where
-the shell still was, and `CDPATH=evil; cd clean && git commit` scanned `clean`
-while bash committed in `evil/clean`. A `cd` behind `&&` or `||`, in a pipe, a
-group or the background, or into a directory that does not exist, now moves
-the walk only for the rest of its own `&&` chain, and a git command after the
-chain ends is refused; a relative `cd` on a line that sets `CDPATH` is
-refused; after `chdir` (zsh only; "command not found" in bash and sh) the
-directory is unknown. Two lines main passed are now refused for this: `git
-status && cd sub && ls; git add f.txt && git commit -m x` and `[ -d sub ] &&
-cd sub; git add f.txt && git commit -m x` (use `git -C sub` or separate
-calls).
+commit -m x; git commit -m y` and `true || cd clean && git commit -m x`
+scanned `clean` while the commit ran where the shell still was, and
+`CDPATH=evil; cd clean && git commit` scanned `clean` while bash committed in
+`evil/clean`. A `cd` behind `&&`, in a subshell, a group, a pipe or the
+background, or into a directory that does not exist, now moves the walk only
+for the rest of its own `&&` chain, and a git command after the chain ends is
+refused; behind `||` the directory is unknown at once; a relative `cd` on a
+line that sets `CDPATH` is refused; after `chdir` (zsh only; "command not
+found" in bash and sh) the directory is unknown. Lines main passed are now
+refused in these classes (use `git -C <path>` or separate calls):
+- a `cd` that may not have run: after `&&` with a left side that can fail
+  (`git status && cd sub && ls; git add f.txt && git commit -m x`), or after
+  `||` (`true || cd sub && git commit -m x`);
+- `CDPATH` set on the line (`CDPATH=nowhere; cd sub && git commit -m x`);
+- any `chdir` (`chdir sub; git commit -m x`).
+
 `cd "$W"` is still refused, as on main: write the literal path. The walk's
 known gaps are listed in docs/hooks.md.
 

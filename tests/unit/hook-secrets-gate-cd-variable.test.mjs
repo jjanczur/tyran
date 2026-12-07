@@ -123,6 +123,35 @@ test('E4/E5 in the literal form, which main passed, are refused', () => {
 });
 
 /**
+ * Review of 7faf397, S-3: `a || cd x && git commit` groups as
+ * `(a || cd x) && git commit`, so when `a` succeeds the `cd` is skipped and
+ * the commit still runs where the shell was. Main and 7faf397 followed the
+ * `cd` (key committed in `dirty`). A move behind `||` leaves the directory
+ * unknown at once, even for the rest of its chain.
+ */
+test('a cd behind || leaves the directory unknown, even inside its chain', () => {
+  const dir = tree();
+  for (const command of [
+    `true || cd ${join(dir, 'clean')} && git commit -q -m x`,
+    'true || cd ../clean && git commit -q -m x',
+    `git fetch || pushd ${join(dir, 'clean')} && git commit -q -m x`,
+  ]) {
+    assert.ok(resolvedTo(command, join(dir, 'dirty')).unmodellable.length > 0, command);
+  }
+  // S-4: an absolute cd restores a known directory only when it surely runs.
+  // Behind `||` it does not, so after a chdir the directory stays unknown.
+  assert.ok(
+    resolvedTo(`chdir ../dirty; true || cd ${join(dir, 'clean')} && git commit -q -m x`, join(dir, 'clean')).unmodellable
+      .length > 0,
+  );
+  // `cd x || exit` is the ordinary idiom: the `||` follows the cd, not the reverse.
+  assert.deepEqual(resolvedTo(`cd ${join(dir, 'clean')} || exit 1; git commit -q -m x`, dir), {
+    dirs: [join(dir, 'clean')],
+    unmodellable: [],
+  });
+});
+
+/**
  * Round two, MUST-3, in the literal form (H1b, H2b, I6b): the walk checks
  * `clean` when the hook runs; by the time the `cd` runs an earlier command
  * may have moved, locked or re-created it. Main follows these lines, and so

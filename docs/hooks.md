@@ -241,11 +241,14 @@ stack, and anything that could move the shell in a way that model cannot
 follow — `eval`, `source`, `. FILE`, `cd -`, a path needing expansion — is a
 refusal rather than an assumption.
 
-A `cd` that might not have run is not assumed to have run. Behind `&&` or
-`||`, in a pipe, a group or the background, or into a directory that does not
-exist, it moves the walk only for the rest of its own `&&` chain; a git
-command after the chain ends (`false && cd x; git commit`) is refused, because
-the shell may still be where it was. A relative `cd` on a line that sets
+A `cd` that might not have run is not assumed to have run. Behind `&&`, in a
+subshell, a `{ … }` group, a pipe or the background, or into a directory that
+does not exist, it moves the walk only for the rest of its own `&&` chain, and
+any other separator ends that chain, a closing parenthesis included: `(cd x
+&& git commit)` is followed, while `false && cd x; git commit` and `(cd x) &&
+git commit` are refused, because the shell may still be where it was. Behind
+`||` the directory is unknown at once: `a || cd x && git commit` runs the
+commit whether or not the `cd` ran. A relative `cd` on a line that sets
 `CDPATH` is refused too: `CDPATH` decides where it lands. After `chdir` the
 directory is unknown: it is `cd` in zsh and "command not found" in bash and
 sh, and the gate cannot tell which shell runs the line.
@@ -265,6 +268,9 @@ sh, and the gate cannot tell which shell runs the line.
 - A redirection into `.git` earlier on the line (a gitfile, `.git/index`,
   `objects/info/alternates`) changes which repository or index the commit
   uses.
+- A path with `..` after a symlink: the walk resolves `..` by name, while
+  `git -C` and `cd -P` resolve it through the real directory, so `git -C
+  lnk/..` can land in another repository.
 
 ### The same scan in CI
 

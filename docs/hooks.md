@@ -245,21 +245,15 @@ A `cd` that might not have run is not assumed to have run. Behind `&&` or
 `||`, in a pipe, a group or the background, or into a directory that does not
 exist, it moves the walk only for the rest of its own `&&` chain; a git
 command after the chain ends (`false && cd x; git commit`) is refused, because
-the shell may still be where it was. A relative `cd` on a line that sets
-`CDPATH` is refused too: `CDPATH` decides where it lands.
+the shell may still be where it was. A `cd` after a command that may have
+changed the file system (anything but a few readers, `git add`/`commit`/
+`status` and the like: `mv`, `rm`, `mkdir`, `chmod`, a script, a checkout)
+leaves the directory of what follows unknown, because the walk looks at the
+directory when the hook runs, not when the `cd` does. A relative `cd` on a
+line that sets `CDPATH` is refused too: `CDPATH` decides where it lands. zsh's
+`chdir` is walked as `cd`.
 
-One expansion is followed, because the line itself says the answer: `W=/path;
-cd "$W" && git commit` walks into `/path`. Only one narrow form
-(`substituteLiteralVariables`): the line holds exactly one assignment
-statement, `W=<plain path>`, at the head of a statement that surely runs; every
-mention of `$W` is the double-quoted `"$W"` or `"${W}"`; the `cd`/`pushd`
-argument is exactly that, after `;`, a newline, or `&&` straight behind the
-assignment; and nothing on the line can change the variable or what `cd`
-does — no `IFS`, `CDPATH`, `$'…'`, `export`, `declare`, `printf -v`, `read`,
-`alias`, `eval`, `shopt` or other builtin that can, no compound command,
-function, group, subshell, pipe, `||`, background `&`, here-doc or command
-substitution. Anything else is refused exactly as before, and the refusal
-names the spelling that works: `git -C <literal path>`.
+`cd "$W"` is still refused, whatever set `W`: write the literal path.
 
 ### The same scan in CI
 
@@ -654,7 +648,8 @@ these hold:
   `i`, `c`, `y`; no option after an operand.
 
 Any other line is decoded whole, and the value of each `$'…'` in it is
-decoded once more, because it can be a notation again (`$'\\x1b'` hands
+decoded once more, wherever it stands (inside a subshell, before a comment,
+after a here-doc), because it can be a notation again (`$'\\x1b'` hands
 printf the notation `\x1b`). In a line read per statement, a reader's
 arguments are not decoded — except `rg` with a separator option (`--field-match-separator`
 and its siblings), whose value is printed with escapes decoded, measured;

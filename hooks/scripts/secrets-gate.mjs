@@ -467,170 +467,6 @@ export function shellWords(segment) {
   return { words, closed: quote === null };
 }
 
-// ------------------------------------- a directory named through a variable
-
-/** A value this gate will put in place of `$NAME`: a path with no shell meaning at all. */
-const LITERAL_VALUE = /^[A-Za-z0-9_./@%+=:,-]+$/;
-
-/** `cd`/`pushd` whose whole argument is one double-quoted variable: `"$W"` or `"${W}"`. */
-const CD_VARIABLE = /^(\s*(?:cd|pushd)\s+)(?:"\$\{([A-Za-z_]\w*)\}"|"\$([A-Za-z_]\w*)")(\s*)$/;
-
-/** Words that open or close a compound command, or a function body. */
-const COMPOUND_WORDS = new Set([
-  'if', 'then', 'else', 'elif', 'fi', 'for', 'select', 'while', 'until', 'do', 'done', 'case', 'esac',
-  'function', '{', '}', '!', '[[', 'repeat', 'foreach', 'time', 'nocorrect', '-',
-]);
-
-/**
- * Shell builtins (bash and zsh) that run in THIS shell and can assign a
- * variable, run text as code, or change what `cd` does: `read`, `printf -v`,
- * `export`, `declare`, `alias`, `eval`, `shopt -s cdable_vars`, `setopt`,
- * `enable -n cd`, `trap ... DEBUG` and the rest. External programs cannot
- * touch this shell's variables; these can, so a line naming one is not read.
- * The few builtins that cannot are left out: `cd`, `pushd`, `popd`, `echo`,
- * `pwd`, `true`, `false`, `test`, `[`, `:`.
- */
-const SHELL_CHANGING_BUILTINS = new Set([
-  '.', 'alias', 'autoload', 'bg', 'bind', 'bindkey', 'break', 'builtin', 'caller', 'command', 'compgen',
-  'complete', 'compopt', 'continue', 'coproc', 'declare', 'dirs', 'disable', 'disown', 'emulate', 'enable',
-  'eval', 'exec', 'exit', 'export', 'fc', 'fg', 'float', 'functions', 'getln', 'getopts', 'hash', 'history',
-  'integer', 'jobs', 'kill', 'let', 'local', 'logout', 'mapfile', 'noglob', 'print', 'printf', 'private',
-  'r', 'read', 'readarray', 'readonly', 'return', 'sched', 'set', 'setopt', 'shift', 'shopt', 'source',
-  'strftime', 'suspend', 'trap', 'type', 'typeset', 'ulimit', 'umask', 'unalias', 'unfunction', 'unhash',
-  'unset', 'unsetopt', 'vared', 'wait', 'whence', 'zformat', 'zle', 'zmodload', 'zparseopts', 'zregexparse',
-  'zstyle', 'zsystem',
-]);
-
-/** A statement that is one assignment and nothing else. */
-const WHOLE_ASSIGNMENT = /^\s*([A-Za-z_]\w*)=(\S*)\s*$/;
-
-/** A run of separators that neither forks nor makes the next statement conditional on failure. */
-function plainRun(run) {
-  // Redirections first (`2>&1`, `&>f`, `>|f`): their `&` and `|` are not a fork.
-  const rest = run.replace(/[ \t]/g, '').replace(/&>>?|>>?&?|<&?|>\|/g, '');
-  return /^(;|\n|&&)*$/.test(rest);
-}
-
-/**
- * The command with `cd "$W"` rewritten to `cd <value>` where the line itself
- * gave `W` a literal value, in a shape where nothing else on the line can
- * have changed it. Only the walk that finds the working directory reads the
- * result; the text that is scanned is always the command as written.
- *
- * `W=/path; cd "$W" && git commit` was refused as if the directory were
- * unknowable, though the line said it two words earlier. The rewrite happens
- * only when every one of these holds; any other line is returned unchanged,
- * and the `cd` is refused exactly as before:
- *
- *  - the split HONOURS quotes (unlike `splitSegments`, whose safe direction is
- *    more segments): an "assignment" inside a commit message must never be
- *    read as one;
- *  - nothing on the line can run text as code or fork: no here-doc, backquote,
- *    `$(`, `$'...'`, comment, subshell, group, function body, brace, pipe,
- *    `||` or background `&`;
- *  - nothing on the line can change the variable or what `cd` does: no
- *    `IFS`, no `CDPATH`, no builtin from `SHELL_CHANGING_BUILTINS` (`export`,
- *    `declare`, `printf -v`, `read`, `alias`, `eval`, `shopt`, ...), no
- *    program spelled through an expansion or a glob, no compound command;
- *  - the line holds EXACTLY ONE assignment statement, `W=<literal>`, at the
- *    head of a statement that surely runs (first, or after `;` or a newline),
- *    with a plain path for a value, unquoted or wholly quoted;
- *  - every mention of `$W` on the line is the double-quoted `"$W"` or
- *    `"${W}"`, so no field splitting or glob touches it;
- *  - the use is `cd "$W"` / `pushd "$W"` after the assignment, run after `;`,
- *    a newline, or `&&` straight behind the assignment — never a `cd` that a
- *    failed command before it would skip — and no bare mention of `W` in
- *    between.
- */
-export function substituteLiteralVariables(command) {
-  const text = String(command);
-  if (/(^|[^<])<<-?(?!<)/.test(text) || text.includes('`') || text.includes('$(') || text.includes("$'")) return text;
-  if (/\b(IFS|CDPATH)\b/.test(text)) return text;
-  // Statements with their offsets and the separator run in front of each.
-  const statements = [];
-  let start = 0;
-  let run = '';
-  let quote = null;
-  const close = (end) => {
-    if (text.slice(start, end).trim() !== '') {
-      statements.push({ start, end, before: run });
-      run = '';
-    }
-  };
-  for (let k = 0; k < text.length; k++) {
-    const ch = text[k];
-    if (quote === "'") {
-      if (ch === "'") quote = null;
-    } else if (quote === '"') {
-      if (ch === '\\') k++;
-      else if (ch === '"') quote = null;
-    } else if (ch === '\\') {
-      k++;
-    } else if (ch === '#' && (k === 0 || /[\s;&|()<>]/.test(text[k - 1]))) {
-      // A comment. `W=/safe # ; W=/other` assigns /safe; read as code, the
-      // second assignment would win. Not modelled: the line is left as is.
-      return text;
-    } else if ('(){}'.includes(ch)) {
-      return text;
-    } else if (ch === "'" || ch === '"') {
-      quote = ch;
-    } else if (';&|\n<>'.includes(ch)) {
-      close(k);
-      run += ch;
-      start = k + 1;
-    }
-  }
-  if (quote !== null) return text;
-  close(text.length);
-  if (!statements.every((st) => plainRun(st.before))) return text;
-
-  let assignment = null;
-  for (const st of statements) {
-    const body = text.slice(st.start, st.end);
-    const assigned = WHOLE_ASSIGNMENT.exec(body);
-    if (assigned !== null) {
-      if (assignment !== null) return text;
-      assignment = { st, assigned };
-      continue;
-    }
-    const words = shellWords(body.trim()).words;
-    let i = 0;
-    while (i < words.length && /^[A-Za-z_]\w*=/.test(words[i])) i++;
-    const program = words[i] ?? '';
-    if (COMPOUND_WORDS.has(program) || SHELL_CHANGING_BUILTINS.has(program)) return text;
-    if (program !== '[' && /[$`*?[\]~]/.test(program)) return text;
-  }
-  if (assignment === null) return text;
-
-  const { st: at, assigned } = assignment;
-  const name = assigned[1];
-  if (!/^[;\n]*$/.test(at.before)) return text;
-  const value = shellWords(text.slice(at.start, at.end).trim()).words[0].slice(name.length + 1);
-  const raw = assigned[2];
-  const quotedWhole = /^'[^']*'$|^"[^"$\\]*"$/.test(raw);
-  if (!((quotedWhole || !/['"\\]/.test(raw)) && LITERAL_VALUE.test(value))) return text;
-  const mentions = text.match(new RegExp(`\\$\\{?${name}(?!\\w)`, 'g'))?.length ?? 0;
-  const quoted = text.match(new RegExp(`"\\$${name}"|"\\$\\{${name}\\}"`, 'g'))?.length ?? 0;
-  if (mentions !== quoted) return text;
-
-  let out = '';
-  let copied = 0;
-  for (let n = statements.indexOf(at) + 1; n < statements.length; n++) {
-    const st = statements[n];
-    const body = text.slice(st.start, st.end);
-    const use = CD_VARIABLE.exec(body);
-    const usedName = use === null ? null : (use[2] ?? use[3]);
-    const surelyRuns = /^[;\n]+$/.test(st.before) || (st.before === '&&' && statements[n - 1] === at);
-    if (usedName === name && surelyRuns) {
-      out += text.slice(copied, st.start) + use[1] + value + use[4];
-      copied = st.end;
-      continue;
-    }
-    if (new RegExp(`(^|[^$\\w{])${name}(?!\\w)`).test(body)) break;
-  }
-  return out + text.slice(copied);
-}
-
 /** `NAME=value` in the program slot: an assignment for the command after it. */
 const ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
@@ -1073,6 +909,22 @@ export class ScanFailure extends Error {
   }
 }
 
+/** Programs that leave the file system as it is: nothing they do moves or replaces a directory. */
+const FILE_SYSTEM_READERS = new Set([
+  '', 'cd', 'chdir', 'pushd', 'popd', 'pwd', 'true', 'false', ':', 'test', '[', 'echo', 'printf',
+  'ls', 'cat', 'head', 'tail', 'wc', 'grep', 'rg',
+]);
+
+/** git subcommands that do not touch the work tree's directories. */
+const GIT_LEAVES_FILES = new Set(['status', 'add', 'commit', 'log', 'diff', 'show', 'fetch', 'push', 'rev-parse']);
+
+/** True when a segment's program cannot have moved, removed, re-created or locked a directory. */
+function leavesFilesAlone(program, tokens) {
+  const name = basename(program);
+  if (name === 'git') return GIT_LEAVES_FILES.has(tokens[1]);
+  return FILE_SYSTEM_READERS.has(name);
+}
+
 /** True when a separator run ends an `&&` chain: `;`, a newline, `||`, a pipe or a background `&`. */
 function endsChain(run) {
   const rest = run.replace(/[ \t]/g, '').replace(/&>>?|>>?&?|<&?|>\|/g, '');
@@ -1173,12 +1025,17 @@ export function planCommand(command, startDir) {
   let moveMayNotHaveRun = false;
   /** Set when such a chain has ended: the directory of what follows is not known. */
   let cwdUnknown = false;
+  /**
+   * Set once a command on this line that may change the file system has been
+   * passed (`mv`, `rm`, `mkdir`, `chmod`, a script, ...). The walk checks a
+   * `cd` target NOW, when the hook runs; a command before the `cd` may have
+   * moved, removed, re-created or locked it by the time the `cd` runs.
+   */
+  let filesMayHaveChanged = false;
   /** `CDPATH` named on the line decides where a relative `cd` lands. */
   const cdpathOnLine = /\bCDPATH\b/.test(String(command));
 
-  // `W=/x; cd "$W"` is walked as `cd /x` (see `substituteLiteralVariables`).
-  // Only the walk: every check on the TEXT below still reads `command`.
-  const segments = splitSegmentsWithSeparators(substituteLiteralVariables(command));
+  const segments = splitSegmentsWithSeparators(command);
   for (let n = 0; n < segments.length; n++) {
     const { text: segment, before } = segments[n];
     const raw = tokensOf(segment);
@@ -1251,13 +1108,18 @@ export function planCommand(command, startDir) {
     }
 
     // ---- directory movement ------------------------------------------------
-    const move = basename(program);
+    // zsh's `chdir` is `cd` under another name.
+    const move = basename(program) === 'chdir' ? 'cd' : basename(program);
     // Run in this shell, for certain: first in its statement, not in a pipe,
     // a group or the background.
     const surelyRuns = /^[;\n\r]*$/.test(before) && !forks(segments[n + 1]?.before ?? '');
-    if (move === 'cd' || move === 'pushd' || move === 'popd') {
-      if (!surelyRuns) moveMayNotHaveRun = true;
-    }
+    const isMove = move === 'cd' || move === 'pushd' || move === 'popd';
+    if (isMove && !surelyRuns) moveMayNotHaveRun = true;
+    // A move into a directory an earlier command may have changed: what
+    // follows runs somewhere this walk cannot see, even inside the chain
+    // (`mv r gone; mkdir r; cd r && git commit` commits the repo above).
+    if (isMove && filesMayHaveChanged) cwdUnknown = true;
+    if (!isMove && !/[<>]&?$/.test(before) && !leavesFilesAlone(program, tokens)) filesMayHaveChanged = true;
     if (move === 'cd' || move === 'pushd') {
       // `-` has to be admitted here: filtering every token that starts with a
       // dash made the `cd -` branch below unreachable, so a guard that reads
@@ -1272,9 +1134,8 @@ export function planCommand(command, startDir) {
       } else if (!isLiteralPath(arg)) {
         unmodellable.push({
           what:
-            `\`${move}\` names a directory that needs shell expansion (a variable is followed only in ` +
-            'one narrow form: a single plain `NAME=/path` statement earlier on the same line, used as ' +
-            '`cd "$NAME"`); name the repository with ' +
+            `\`${move}\` names a directory that needs shell expansion, and this gate never expands ` +
+            'one; write the path literally, or name the repository with ' +
             '`git -C <literal path>` instead',
         });
       } else if (cdpathOnLine && !isAbsolute(arg) && !/^\.\.?(\/|$)/.test(arg)) {
@@ -1285,7 +1146,7 @@ export function planCommand(command, startDir) {
         if (move === 'pushd') stack.push(cur);
         cur = resolvePath(cur, arg);
         if (!isDirectory(cur)) moveMayNotHaveRun = true;
-        else if (surelyRuns && isAbsolute(arg)) cwdUnknown = false;
+        else if (surelyRuns && isAbsolute(arg) && !filesMayHaveChanged) cwdUnknown = false;
       }
       continue;
     }
@@ -1301,8 +1162,9 @@ export function planCommand(command, startDir) {
       unmodellable.push({
         what:
           'a `cd` earlier on this line may not have run (a failed command before it skips it, or its ' +
-          'directory does not exist yet), so this git command\'s directory is not known; name the ' +
-          'repository with `git -C <literal path>` instead',
+          'directory does not exist yet), or a command before it on the line may have moved, removed ' +
+          'or replaced its directory, so this git command\'s directory is not known; name the ' +
+          'repository with `git -C <literal path>` instead, or run the commands in separate calls',
       });
     }
     const repoDir = (dashC, flagWords, gitDir, workTree) => {

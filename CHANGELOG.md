@@ -18,8 +18,8 @@ whose script only substitutes and prints, the four expanders, a few plain
 filters), with no `$_`, `$'...'`, substitution, here-doc, comment, subshell,
 group, function or brace expansion; `printf` decodes only its format when the
 format is plainly the first word and prints its arguments as they are. Any
-other line is decoded whole, as before, and each `$'...'` value once more
-(`$'\\x1b'` hands printf `\x1b`) — after review found 25 lines (a function or alias named `grep`, a
+other line is decoded whole, as before, and each `$'...'` value in it once
+more, wherever it stands (`$'\\x1b'` hands printf `\x1b`) — after review found 25 lines (a function or alias named `grep`, a
 `./grep` symlink, `git grep -O`, sed's `e`, `$_`, `read`, a pipe into `sh` or
 `xargs`, a printf format behind a redirection or a brace) that the first
 version passed and that wrote U+001B into a file.
@@ -46,17 +46,6 @@ on catalogue-like text (review measured 7.8-8.1 s on TypeScript-shaped text,
 and keyword-dense text overran at 9.5 MiB already), at 24 MiB it once overran. Past the ceiling or the deadline the gate still
 refuses, and the refusal names the knob.
 
-**secrets-gate and policy-gate: `W=/path; cd "$W" && git ...`.** One narrow
-form is followed: exactly one assignment statement `W=<plain path>` on the
-line, used as the double-quoted `cd "$W"` after `;`, a newline or `&&`
-straight behind it, on a line with no builtin that can change a variable or
-what `cd` does (`export`, `declare`, `printf -v`, `read`, `alias`, `eval`,
-`shopt`, ...), no `IFS`, `CDPATH` or `$'...'`, and no compound command,
-function, group, subshell, pipe, `||` or background `&`. Everything else is
-refused as before, and the refusal now names `git -C <literal path>`. The
-first version of this followed more, and review measured two lines that then
-committed a key in another directory.
-
 **secrets-gate and policy-gate: a `cd` that may not have run, and `CDPATH`.**
 Also true on main, in the literal form: `false && cd clean && git commit -m x;
 git commit -m y` scanned `clean` while the second commit ran where the shell
@@ -65,7 +54,12 @@ bash committed in `evil/clean`. A `cd` behind `&&` or `||`, in a pipe, a
 group or the background, or into a directory that does not exist, now moves
 the walk only for the rest of its own `&&` chain, and a git command after the
 chain ends is refused; a relative `cd` on a line that sets `CDPATH` is
-refused.
+refused. Likewise `mv clean gone; cd clean; git commit`, its `chmod 000`
+variant and `mv clean gone; mkdir clean; cd clean && git commit`, which main
+scanned `clean` for: a `cd` after a command that may have changed the file
+system leaves the directory of what follows unknown. zsh's `chdir` is walked
+as `cd` (main ignored it). `cd "$W"` is still refused, as on main: write the
+literal path.
 
 **The permissive profile: `boundaries.preset: permissive`.** For a repository
 where agents are meant to change anything. The policy gate and the write

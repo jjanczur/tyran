@@ -1,26 +1,24 @@
 /**
- * `W=/path; cd "$W" && git commit ...` — a directory named through a variable
- * assigned earlier on the same line.
+ * Where a `git` command lands after a `cd` on the same line.
  *
- * `planCommand` (read by both the secrets gate and the policy gate) refused
- * every `cd` whose argument needed expansion, so a line that set the variable
- * two words earlier was refused as if the directory were unknowable. It is
- * not: a plain literal assignment, made unconditionally in this shell, is as
- * readable as the path itself. It is followed only when ALL of these hold,
- * and every other spelling keeps the refusal, now naming `git -C`:
+ * `cd "$W"` — a directory named through ANY expansion — is refused, exactly
+ * as on main: `planCommand` (read by the secrets gate and the policy gate)
+ * never expands a variable. A first version of this branch followed a plain
+ * `W=/path` assignment earlier on the line; two reviews found lines where the
+ * shell had a different `W` (`export $'\x57=...'`, `IFS`, `_` and `SECONDS`
+ * that the shell rewrites, arithmetic reassignment through `$[...]`) and
+ * committed a key in a directory the gate never scanned. The owner removed
+ * the feature; every one of those lines is pinned below and must be refused.
  *
- *  - the assignment is a statement of its own (`W=/x cmd` sets W for `cmd`
- *    only, and `$W` on that line is expanded before it);
- *  - the value is literal: no `$`, quote-internal expansion, `~`, whitespace;
- *  - nothing between it and the use runs it conditionally or in a subshell
- *    (`false && W=/x; cd $W`, `(W=/x); cd $W`, `W=/x | cat; cd $W`);
- *  - the name is not assigned, read, unset or looped over again before the use;
- *  - the use is `cd`/`pushd` with exactly `"$W"` or `"${W}"`.
- *
- * Narrowed after review of 522f420 (see `substituteLiteralVariables`): one
- * assignment on the line, no builtin that can change a variable or `cd`, no
- * `IFS`, `CDPATH`, `$'...'`, pipe, `||`, group or subshell, and a `cd` that
- * surely runs.
+ * What stays is narrower and closes holes main has in the LITERAL form:
+ *  - a `cd` that may not have run (behind `&&`/`||`, in a pipe, a group or
+ *    the background, into a directory that does not exist) moves the walk
+ *    only for the rest of its own `&&` chain;
+ *  - a `cd` after a command that may have changed the file system (`mv`,
+ *    `rm`, `mkdir`, `chmod`, a script) makes the directory of what follows
+ *    unknown, because the walk checks the directory when the hook runs;
+ *  - a relative `cd` on a line that sets `CDPATH` is refused;
+ *  - zsh's `chdir` is walked as `cd`.
  */
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -30,36 +28,53 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
-import { handle, planCommand, substituteLiteralVariables } from '../../hooks/scripts/secrets-gate.mjs';
+import { handle, planCommand } from '../../hooks/scripts/secrets-gate.mjs';
 
 const HAVE_GITLEAKS = spawnSync('gitleaks', ['version'], { stdio: 'ignore' }).error === undefined;
 const NEEDS_SCANNER = HAVE_GITLEAKS ? false : 'gitleaks is not installed here; CI installs it and fails on any skip.';
+
+const temps = [];
+process.on('exit', () => {
+  for (const dir of temps) rmSync(dir, { recursive: true, force: true });
+});
 
 const resolvedTo = (command, start = '/start') => {
   const plan = planCommand(command, start);
   return { dirs: plan.targets.map((t) => t.dir), unmodellable: plan.unmodellable.map((u) => u.what) };
 };
 
-test('a literal assignment earlier on the line resolves the `cd` that uses it', () => {
+/** A real directory holding `clean/` and `dirty/`, so a `cd` into them succeeds when the hook looks. */
+function tree() {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'tyran-cdtree-')));
+  temps.push(dir);
+  mkdirSync(join(dir, 'clean'));
+  mkdirSync(join(dir, 'dirty'));
+  return dir;
+}
+
+test('a cd through any expansion is refused, as on main, and the refusal names the literal spelling', () => {
   for (const command of [
     'W=/repo/sub; cd "$W" && git commit -m x',
     'W=/repo/sub && cd "$W" && git commit -m x',
     'W=/repo/sub\ncd "${W}" && git commit -m x',
-    "W='/repo/sub'; cd \"${W}\" && git commit -m x",
-    'W=/repo/sub; cd "$W" && git commit -m x 2>&1',
+    'W=/repo/sub; cd $W && git commit -m x',
+    'cd "$UNSET" && git commit -m x',
+    'cd ~/repo && git commit -m x',
   ]) {
-    assert.deepEqual(resolvedTo(command), { dirs: ['/repo/sub'], unmodellable: [] }, command);
+    const { unmodellable } = resolvedTo(command);
+    assert.ok(unmodellable.length > 0, command);
   }
+  const plan = planCommand('W=/repo/sub; cd "$W" && git commit -m x', '/start');
+  assert.match(plan.unmodellable.map((u) => u.what).join('\n'), /write the path literally/);
+  assert.match(plan.unmodellable.map((u) => u.what).join('\n'), /git -C/);
 });
 
 /**
- * Review of 522f420: six lines where the first version followed the variable
- * and a real shell then committed in ANOTHER directory (E1, E3 measured
- * COMMITTED in `dirty`), or where nothing on the line proved the `cd` ran.
- * Each now behaves exactly as main: the `cd` is not followed, and a commit
- * that depends on it is refused.
+ * Every line two reviews ran to a key committed in an unscanned directory
+ * through the variable spelling (rounds of 522f420 and 30d0b77). `<U>` in the
+ * review is the login name; any identifier serves here.
  */
-test('E1-E6: a line that can change the variable, or skip the cd, is not followed', () => {
+test('the review lines: E1-E6 and the nine of round two are refused', () => {
   for (const [id, command] of [
     ['E1', "W=/repo/clean; export $'\\x57=/repo/dirty'; cd \"$W\" && git commit -q -m x"],
     ['E2', 'n=W; W=/repo/clean; printf -v "$n" /repo/dirty; cd "$W" && git commit -q -m x'],
@@ -67,27 +82,21 @@ test('E1-E6: a line that can change the variable, or skip the cd, is not followe
     ['E4', 'CDPATH=/evil; W=clean; cd "$W" && git commit -q -m x'],
     ['E5', 'false && W=/repo/clean && cd "$W" && git commit -q -m x; git commit -q -m y'],
     ['E6', "alias s='W=/repo/dirty'\nW=/repo/clean\ns\ncd \"$W\" && git commit -q -m x"],
+    ['G1', '_=clean; true dirty; cd "$_" && git commit -q -m x'],
+    ['I7', '_=clean; true dirty; cd "${_}" && git commit -q -m x'],
+    ['G4', 'SECONDS=clean; cd "$SECONDS" && git commit -q -m x'],
+    ['H4', 'LINENO=clean; cd "$LINENO" && git commit -q -m x'],
+    ['G6', 'jacek=clean; true $[$USER=1]; cd "$jacek" && git commit -q -m x'],
+    ['G8', 'jacek=clean; true $a[$USER=1]; cd "$jacek" && git commit -q -m x'],
+    ['H1', 'W=clean; mv clean gone; cd "$W"; git commit -q -m x'],
+    ['H2', 'W=clean; chmod 000 clean; cd "$W"; git commit -q -m x'],
+    ['I6', 'W=clean; mv clean gone; mkdir clean; cd "$W" && git commit -q -m x'],
   ]) {
-    assert.ok(resolvedTo(command).unmodellable.length > 0, `${id}: ${command}`);
-  }
-  // Each of the line-wide conditions on its own, with nothing else to catch the line.
-  for (const command of [
-    "W=/repo/sub; echo $'x'; cd \"$W\" && git commit -m x", // `$'...'` anywhere
-    'IFS=a true; W=/repo/sub; cd "$W" && git commit -m x', // IFS, even as a prefix
-    // zsh accepts a brace body without `;`, and `f` can reassign W in this
-    // shell without the line ever naming W (N=W in the environment).
-    'W=/repo/sub; f() { typeset -g "$N=/repo/x" }; f; cd "$W" && git commit -m x',
-    // a program spelled through an expansion may be `read W`
-    'W=/repo/sub; $CMD; cd "$W" && git commit -m x',
-    // POSIX sh keeps a prefix assignment made in front of a special builtin
-    'W=/repo/sub; W=/repo/dirty :; cd "$W" && git commit -m x',
-  ]) {
-    assert.equal(substituteLiteralVariables(command), command, command);
-    assert.ok(resolvedTo(command).unmodellable.length > 0, command);
+    assert.ok(resolvedTo(command, tree()).unmodellable.length > 0, `${id}: ${command}`);
   }
 });
 
-test('E4/E5 in the literal form, which main passed too, are refused the same way', () => {
+test('E4/E5 in the literal form, which main passed, are refused', () => {
   // CDPATH set on the line: `cd clean` lands in /evil/clean when that exists.
   assert.ok(resolvedTo('CDPATH=/evil; cd clean && git commit -q -m x').unmodellable.length > 0);
   // ... but a path that CDPATH never applies to is still followed.
@@ -114,86 +123,64 @@ test('E4/E5 in the literal form, which main passed too, are refused the same way
   assert.deepEqual(resolvedTo('cd /tmp; git commit -q -m y'), { dirs: ['/tmp'], unmodellable: [] });
 });
 
-test('every spelling outside the narrow rule is still refused, and the refusal names git -C', () => {
+/**
+ * Round two, MUST-3, in the literal form (H1b, H2b, I6b). Main passes all
+ * three: the walk checks `clean` when the hook runs, when it is still the
+ * repository; by the time the `cd` runs it is gone, locked, or a plain
+ * directory inside the repository above.
+ */
+test('a cd after a command that may have changed the file system leaves the directory unknown', () => {
   for (const command of [
-    'W=/repo/sub cd "$W" && git commit -m x', // prefix form: W is set for cd only
-    // Review of 522f420: only the narrow form is followed.
-    'W=/repo/sub && cd $W && git commit -m x', // unquoted: IFS splits it, a glob expands it
-    "W='/repo/sub'; cd ${W} && git commit -m x",
-    'export W=/repo/sub; cd "$W" && git commit -m x', // export: not a plain assignment
-    'A=/repo; W=/repo/sub; cd "$W" && git commit -m x', // two assignments on the line
-    'W=sub; cd /repo && cd "$W" && git commit -m x', // the cd runs only if the first one did
-    'W=/repo/sub; git fetch && cd "$W" && git commit -m x', // likewise
-    'W=/repo/sub; echo $W; cd "$W" && git commit -m x', // an unquoted mention elsewhere
-    'W=/repo/sub; declare -n R=W; R=/x; cd "$W" && git commit -m x',
-    'W=/repo/sub; time read W; cd "$W" && git commit -m x',
-    'W=/repo/sub; $X W; cd "$W" && git commit -m x', // a program spelled through a variable
-    'W=/repo/sub; shopt -s cdable_vars; cd "$W" && git commit -m x',
-    'false && W=/repo/sub; cd "$W" && git commit -m x', // conditional, then a new statement
-    '(W=/repo/sub); cd "$W" && git commit -m x', // subshell
-    'W=/repo/sub | cat; cd "$W" && git commit -m x', // pipeline member
-    'W=/repo/sub; unset W; cd "$W" && git commit -m x',
-    'W=/repo/sub; read W; cd "$W" && git commit -m x',
-    'W=/repo/sub; for W in a b; do :; done; cd "$W" && git commit -m x',
-    'W=/repo/sub; W=$(pwd); cd "$W" && git commit -m x',
-    'W="$HOME/x"; cd "$W" && git commit -m x', // value needs expansion
-    'W=~/x; cd "$W" && git commit -m x', // tilde
-    'W="/repo/sub;x"; cd "$W" && git commit -m x', // a separator inside the value
-    "W='/a b'; cd $W && git commit -m x", // whitespace: word-split when unquoted
-    "W=/repo/sub; cd '$W' && git commit -m x", // single quotes: a literal $W
-    'W=/repo/sub; cd "$W/x" && git commit -m x', // not exactly the variable
-    'git commit -m "a; W=/tmp/evil; b"; cd "$W" && git push origin main', // assignment inside a quote
-    'cd "$UNSET" && git commit -m x',
-    // The assignment's OWN leading separator decides whether it ran.
-    'true || W=/repo/sub; cd "$W" && git commit -m x',
-    'x | W=/repo/sub; cd "$W" && git commit -m x',
-    'echo hi > W=/repo/sub; cd "$W" && git commit -m x',
-    'case y in y) W=/repo/sub ;; esac; cd "$W" && git commit -m x',
-    // A compound command's body runs conditionally, even on a line of its own.
-    'if false; then\nW=/repo/sub\nfi\ncd "$W" && git commit -m x',
-    'while false; do\nW=/repo/sub\ndone\ncd "$W" && git commit -m x',
-    'f() {\nW=/repo/sub\n}\ncd "$W" && git commit -m x',
-    // A comment is not code: only the first assignment runs.
-    'W=/safe # ; W=/repo/sub\ncd "$W" && git commit -m x',
+    'mv clean gone; cd clean; git commit -q -m x',
+    'chmod 000 clean; cd clean; git commit -q -m x',
+    'mv clean gone; mkdir clean; cd clean && git commit -q -m x',
+    './build.sh; cd /usr && git commit -q -m x', // a script may do the same
+    'git checkout other; cd clean && git commit -q -m x', // so may a checkout
   ]) {
-    const { unmodellable } = resolvedTo(command);
-    assert.ok(unmodellable.length > 0, command);
+    assert.ok(resolvedTo(command, tree()).unmodellable.length > 0, command);
   }
-  const plan = planCommand('cd "$W" && git commit -m x', '/start');
-  assert.match(plan.unmodellable.map((u) => u.what).join('\n'), /git -C/);
+  // Commands that cannot move a directory do not count.
+  const dir = tree();
+  assert.deepEqual(resolvedTo('git add -A && git status; cd clean && git commit -q -m x', dir), {
+    dirs: [join(dir, 'clean')],
+    unmodellable: [],
+  });
+  // A redirection target is a file, not a command.
+  assert.deepEqual(resolvedTo('echo x > notes.txt; cd clean && git commit -q -m x', dir), {
+    dirs: [join(dir, 'clean')],
+    unmodellable: [],
+  });
 });
 
-test('the substitution touches only the cd argument, never the text that is scanned', () => {
-  assert.equal(substituteLiteralVariables('W=/r; cd "$W" && git commit -m "$W"'), 'W=/r; cd /r && git commit -m "$W"');
-  // A line it does not model is returned unchanged.
-  const heredoc = 'W=/r; cd "$W" && git commit -F - <<EOF\nmsg\nEOF';
-  assert.equal(substituteLiteralVariables(heredoc), heredoc);
+test("zsh's chdir is walked as cd (round two, S-1)", () => {
+  const dir = tree();
+  assert.deepEqual(resolvedTo('cd clean; chdir ../dirty && git commit -q -m x', dir), {
+    dirs: [join(dir, 'dirty')],
+    unmodellable: [],
+  });
+  assert.ok(resolvedTo('chdir "$W" && git commit -q -m x', dir).unmodellable.length > 0);
 });
 
-test('gate: a key committed in the variable-named repository is still refused', { skip: NEEDS_SCANNER }, async () => {
+test('gate: a key committed in a variable-named repository is refused', { skip: NEEDS_SCANNER }, async () => {
   const base = realpathSync(mkdtempSync(join(tmpdir(), 'tyran-cdvar-')));
-  try {
-    const repo = join(base, 'repo');
-    mkdirSync(repo);
-    const git = (...args) => execFileSync('git', ['-C', repo, ...args], { stdio: 'ignore' });
-    git('init', '-q', '-b', 'main');
-    git('config', 'user.email', 'gate@test.invalid');
-    git('config', 'user.name', 'gate');
-    writeFileSync(join(repo, 'readme.txt'), 'hello\n');
-    git('add', '-A');
-    git('commit', '-q', '-m', 'base');
-    const label = 'RSA PRIVATE KEY';
-    const key = `${'-----BEGIN '}${label}-----\n${randomBytes(48).toString('base64')}\n${randomBytes(48).toString('base64')}\n${'-----END '}${label}-----\n`;
-    writeFileSync(join(repo, 'id.pem'), key);
-    git('add', 'id.pem');
-    const command = `W=${repo}; cd "$W" && git commit -m add`;
-    const verdict = await handle({
-      input: { hook_event_name: 'PreToolUse', tool_name: 'Bash', cwd: base, tool_input: { command } },
-      cwd: base,
-    });
-    assert.equal(verdict.decision, 'deny');
-    assert.match(verdict.reason, /secret-shaped finding/);
-  } finally {
-    rmSync(base, { recursive: true, force: true });
-  }
+  temps.push(base);
+  const repo = join(base, 'repo');
+  mkdirSync(repo);
+  const git = (...args) => execFileSync('git', ['-C', repo, ...args], { stdio: 'ignore' });
+  git('init', '-q', '-b', 'main');
+  git('config', 'user.email', 'gate@test.invalid');
+  git('config', 'user.name', 'gate');
+  writeFileSync(join(repo, 'readme.txt'), 'hello\n');
+  git('add', '-A');
+  git('commit', '-q', '-m', 'base');
+  const label = 'RSA PRIVATE KEY';
+  const key = `${'-----BEGIN '}${label}-----\n${randomBytes(48).toString('base64')}\n${randomBytes(48).toString('base64')}\n${'-----END '}${label}-----\n`;
+  writeFileSync(join(repo, 'id.pem'), key);
+  git('add', 'id.pem');
+  const command = `W=${repo}; cd "$W" && git commit -m add`;
+  const verdict = await handle({
+    input: { hook_event_name: 'PreToolUse', tool_name: 'Bash', cwd: base, tool_input: { command } },
+    cwd: base,
+  });
+  assert.equal(verdict.decision, 'deny');
 });

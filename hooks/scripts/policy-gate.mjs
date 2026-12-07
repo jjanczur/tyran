@@ -2104,9 +2104,8 @@ async function decideBash({ input, toolInput, root, runner, budget, boundaries, 
       `this command pushes, and ${what.length} part(s) of it decide WHERE in a way this gate ` +
         `cannot follow:\n${what.map((w) => `  - ${w}`).join('\n')}`,
       'Write the path literally (`git -C <literal path> push ...`), run the command from that ' +
-        'directory, or split it into separate tool calls so each one is unambiguous. A variable is ' +
-        'followed only in one narrow form: a single plain `NAME=/path` statement earlier on the same line, ' +
-        'used as `cd "$NAME"`. The gate never expands variables or runs a shell ' +
+        'directory, or split it into separate tool calls so each one is unambiguous. The gate never ' +
+        'expands variables (`cd "$W"` is refused: write the path itself) or runs a shell ' +
         'to find out where a command would land.',
     );
   }

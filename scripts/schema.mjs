@@ -412,7 +412,9 @@ export function validateConfig(doc) {
  * nobody typed it, every projection Tyran writes existed and nothing read
  * them. Defaulting off would preserve exactly that.
  */
-export const BOARD_DEFAULTS = Object.freeze({ autostart: true, port: 4173, write: true, open: false });
+// 0.1.56 (Jacek 08.12): autostart now defaults OFF. Detached boards outlived their sessions on the fleet (4 at once, ~140 MB,
+// the port range running out) and nobody read them; `board: { autostart: true }` in .tyran/config.yaml turns it back on.
+export const BOARD_DEFAULTS = Object.freeze({ autostart: false, port: 4173, write: true, open: false });
 
 /**
  * `secrets.max_payload_mib` — how much one commit or push the secrets gate

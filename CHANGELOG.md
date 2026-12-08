@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.56 — 2026-12-08
+
+### The fleet's model and effort table, and the board off by default
+
+**Review is always the deep tier at high effort; implementation the deep tier at medium.** `tiers.mjs` has a new
+`ROLE_FIXED` table for `reviewer` and `implementer`: tier and effort no longer move with the profile or `--risk`
+(a `--risk high` reviewer used to land on the deep tier at xhigh, and a deep-tier reviewer would have been lifted to the
+top tier). An explicit `--tier`/`--effort` still wins. The agents' frontmatter carries the same effort, so a conductor
+that passes no effort gets it too. The conductor role is the deep tier on the balanced profile (top only on `full`).
+Measured on one Mac over 7 days: reviewer subagents were a third of all output, all of it on the strongest model at
+high or xhigh effort.
+
+**The board no longer starts by itself.** `board.autostart` defaults to false: detached boards outlived their
+sessions (four at once, about 140 MB, the port range running out). Set `board: { autostart: true }` to keep it.
+
 ## 0.1.55 — 2026-12-07
 
 ### Gates that refused harmless work, a configurable size ceiling, and the permissive profile

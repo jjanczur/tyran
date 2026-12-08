@@ -126,7 +126,8 @@ export const ROLE_TIERS = Object.freeze({
   // one file where model names may live and the CLI says out loud, on stderr,
   // that it cannot enforce it. A row that silently did nothing would be worse
   // than no row: it would read as configuration.
-  conductor: { eco: 'deep', balanced: 'top', full: 'top' },
+  // Fleet table (08.12): concept work is the deep tier at high effort; the top tier is a deliberate, per-session choice.
+  conductor: { eco: 'deep', balanced: 'deep', full: 'top' },
 });
 
 /**
@@ -147,6 +148,17 @@ export const ROLE_FLOOR = Object.freeze({
   // One weak coordinator spends a whole team's budget on the wrong plan, and
   // the floor is what `--profile eco --risk low` cannot shift out of.
   conductor: 'deep',
+});
+
+/**
+ * Fleet table (Jacek 08.12, TauFlow ART-17 F-70/F-71/F-76): for these roles the tier AND the effort are fixed, whatever the
+ * profile or the risk argument says. Review is where a miss costs most, so it is always the deep tier at high effort (and a
+ * `--risk high` can no longer lift it to the top tier at xhigh); implementation is the deep tier at medium, and a fix round
+ * raises the EFFORT, not the model, so the cache survives. An explicit --tier/--effort from the conductor still wins.
+ */
+export const ROLE_FIXED = Object.freeze({
+  reviewer: { tier: 'deep', effort: 'high' },
+  implementer: { tier: 'deep', effort: 'medium' },
 });
 
 export const ROLES = Object.freeze(Object.keys(ROLE_TIERS));
@@ -227,6 +239,8 @@ export function resolveTier(role, profile, risk = 'normal', override = {}) {
       throw new Error(`unknown tier override "${escapeInvisible(override.tier)}" (known: ${TIER_ORDER.join(', ')})`);
     }
     tier = override.tier;
+  } else if (ROLE_FIXED[role]) {
+    tier = ROLE_FIXED[role].tier;
   } else {
     const base = ROLE_TIERS[role][profile];
     const shift = risk === 'high' ? 1 : risk === 'low' ? -1 : 0;
@@ -254,6 +268,8 @@ export function resolveEffort(role, profile, risk = 'normal', override = {}) {
       );
     }
     effort = override.effort;
+  } else if (ROLE_FIXED[role] && (override.tier === undefined || override.tier === null)) {
+    effort = ROLE_FIXED[role].effort;
   } else {
     const tier = resolveTier(role, profile, risk, override);
     const base = EFFORT_BY_TIER[tier];
@@ -305,11 +321,15 @@ export function resolveModel(config, role, profile, risk = 'normal', override = 
   // available. Doing it the other way round would fall back from a tier the
   // run was never going to use.
   const attempts = Number.isInteger(override.attempts) && override.attempts > 0 ? override.attempts : 0;
-  const climbed = attempts === 0 ? tier : escalateTier(tier, attempts);
+  // Fleet table roles escalate the EFFORT on the same model (the cache survives a change of effort, not of model).
+  const fixed = ROLE_FIXED[role] && (override.tier === undefined || override.tier === null);
+  const climbed = attempts === 0 || fixed ? tier : escalateTier(tier, attempts);
   const resolved = {
     tier: climbed,
     model: aliasFor(climbed),
-    effort,
+    effort: fixed && attempts > 0 && (override.effort === undefined || override.effort === null)
+      ? EFFORT_ORDER[Math.min(EFFORT_ORDER.indexOf(effort) + Math.min(attempts, MAX_ESCALATION_STEPS), EFFORT_ORDER.indexOf('xhigh'))]
+      : effort,
     floored,
     fell_from: null,
     escalated_from: climbed === tier ? null : tier,
